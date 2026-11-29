@@ -202,13 +202,13 @@ pub fn loop_item_vars(section: &Section, index: usize, value: &str) -> Vec<(Stri
 }
 
 /// Expand a task's `for` into its iterations.
-fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Vec<Iteration> {
+fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Result<Vec<Iteration>> {
     let item = |index: usize, value: String| Iteration {
         vars: loop_item_vars(section, index, &value),
         label: value,
     };
 
-    match spec {
+    Ok(match spec {
         LoopSpec::List(items) => items
             .iter()
             .enumerate()
@@ -224,9 +224,12 @@ fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Vec<Ite
                     }
                     _ => pattern.clone(),
                 };
-                let Ok(paths) = glob::glob(&full) else {
-                    continue;
-                };
+                let paths = glob::glob(&full).map_err(|e| {
+                    Error::Invalid(format!(
+                        "task '{}': invalid glob pattern '{}' in `for`: {}",
+                        section.title, pattern, e.msg
+                    ))
+                })?;
                 for path in paths.flatten() {
                     // Items are relative to the directory the task runs in.
                     let rel = dir.and_then(|d| path.strip_prefix(d).ok()).unwrap_or(&path);
@@ -275,7 +278,7 @@ fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Vec<Ite
                 })
                 .collect()
         }
-    }
+    })
 }
 
 /// Build the plan for `target`.
@@ -426,7 +429,7 @@ pub fn build_plan_in<'a>(
                 }
                 Some(spec) => {
                     let mut seen = HashSet::new();
-                    let items: Vec<_> = expand_loop(section, spec, self.ctx)
+                    let items: Vec<_> = expand_loop(section, spec, self.ctx)?
                         .into_iter()
                         .filter(|it| seen.insert(it.label.clone()))
                         .map(|it| (Some(it.label), it.vars))
@@ -1231,14 +1234,14 @@ mod tests {
     }
 
     #[test]
-    fn glob_loops_accept_absolute_patterns_and_ignore_invalid_ones() {
+    fn glob_loops_accept_absolute_patterns() {
         let dir = std::env::temp_dir().join(format!("mq-task-abs-glob-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "").unwrap();
 
         let pattern = dir.join("*.txt").to_string_lossy().into_owned();
-        let spec = LoopSpec::Glob(vec![pattern.clone(), "[".into()]);
+        let spec = LoopSpec::Glob(vec![pattern]);
         let sections = vec![with_code(looped("t", spec))];
         let plan = build_plan(&sections, "t", false).unwrap();
         assert_eq!(plan.nodes.len(), 1);
@@ -1247,6 +1250,15 @@ mod tests {
             format!("t[{}]", dir.join("a.txt").display())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_invalid_glob_in_a_loop_is_an_error_not_an_empty_loop() {
+        let spec = LoopSpec::Glob(vec!["src/[".into()]);
+        let sections = vec![with_code(looped("t", spec))];
+        let err = build_plan(&sections, "t", false).err().unwrap().to_string();
+        assert!(err.contains("task 't'"), "{err}");
+        assert!(err.contains("invalid glob pattern 'src/['"), "{err}");
     }
 
     #[test]

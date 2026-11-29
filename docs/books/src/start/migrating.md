@@ -27,6 +27,7 @@ mq-task covers what most `justfile`s and `Taskfile.yml`s do, but it is not a dro
 | `[private]` or a leading `_` | a leading `_` or `private = true` |
 | `[confirm("Sure?")]` | `prompt = "Sure?"` (`--yes` skips it) |
 | `[linux]`, `[macos]`, `[windows]`, `[unix]` | `if = 'os() == "linux"'` |
+| `invocation_directory()` | `$MX_INVOCATION_DIR` |
 | `env_var("HOME")`, `os()` | `${HOME}` in `vars`; `getenv("HOME")` and `os()` in an `if` condition |
 | `alias b := build` | `alias = ["b"]` |
 | `import "x.just"` / `mod x` | `imports = ["x.md"]`, used as `x:task` |
@@ -40,7 +41,7 @@ mq-task covers what most `justfile`s and `Taskfile.yml`s do, but it is not a dro
 | first recipe is the default | `default_task = "build"` in `mq-task.toml` or the task file's `meta` block |
 | `just --fmt`, `--evaluate` | no equivalent (`mq-task check` validates the file) |
 
-Not available: recipe groups (`[group]`), `{{ }}` interpolation of arguments or functions into the script text, `invocation_directory()` (a task always runs in the file's directory unless you set `dir`), and running a single line of a recipe.
+Not available: recipe groups (`[group]`), `{{ }}` interpolation of arguments or functions into the script text, and running a single line of a recipe.
 
 ## From Task
 

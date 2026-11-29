@@ -749,14 +749,14 @@ impl Executor {
         let section = p.section;
         let checking = self.use_cache && !self.dry_run;
 
+        if checking {
+            validate_globs(section)?;
+        }
         if checking
             && !section.status.is_empty()
             && self.status_is_up_to_date(section, p.args, task_env, dir, io)?
         {
             return Ok(Freshness::UpToDate("up to date (status)"));
-        }
-        if checking {
-            validate_globs(section)?;
         }
         let fingerprint = (checking && !section.sources.is_empty())
             .then(|| cache::fingerprint(section, full_env, p.args, dir));

@@ -47,18 +47,19 @@ pub(super) fn write_temp_file(lang: &str, code: &str) -> Result<PathBuf> {
         file_ext
     );
     let temp_file = std::env::temp_dir().join(file_name);
-    // Owner-only from creation: state files hold the whole environment.
+    // Owner-only from creation: the script may embed secrets.
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(&temp_file)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, &script_bytes(lang, code)))
-        .map_err(|e| {
-            fs::remove_file(&temp_file).ok();
-            Error::Execution(format!("Failed to write temp file: {}", e))
-        })?;
+    let fail = |e: std::io::Error| Error::Execution(format!("Failed to write temp file: {}", e));
+    // Only a file this call created may be removed on failure; if `create_new`
+    // lost a race, the existing file belongs to someone else.
+    let mut file = options.open(&temp_file).map_err(fail)?;
+    std::io::Write::write_all(&mut file, &script_bytes(lang, code)).map_err(|e| {
+        fs::remove_file(&temp_file).ok();
+        fail(e)
+    })?;
     Ok(temp_file)
 }
 

@@ -5,6 +5,10 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  schedule:
+    # Weekly, so a new advisory against a locked dependency is noticed even
+    # when nothing is merged.
+    - cron: "0 3 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -20,6 +24,7 @@ env:
 jobs:
   test:
     name: Test (${{ matrix.os }})
+    if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -47,6 +52,7 @@ jobs:
 
   lint:
     name: Format and clippy
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -61,3 +67,19 @@ jobs:
       run: cargo fmt --check
     - name: Clippy
       run: cargo clippy --all-targets -- -D warnings
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
+    - uses: taiki-e/install-action@v2.87.28
+      with:
+        tool: cargo-audit
+    # Known vulnerabilities fail the job; unmaintained/unsound warnings do not.
+    - name: Audit
+      run: cargo audit

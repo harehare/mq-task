@@ -5,8 +5,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use colored::Colorize;
-use mq_lang::Engine;
 
+mod extract;
 mod loader;
 
 use crate::config::Config;
@@ -16,8 +16,6 @@ use crate::exec::Executor;
 use crate::graph::{self, GraphFormat};
 use crate::schedule::{self, PlanContext, ScheduleOptions, build_plan_in};
 use crate::section::{ImportSpec, Section};
-
-const SECTIONS_QUERY: &str = include_str!("../sections.mq");
 
 /// Options for [`Runner::run_task_with_options`].
 #[derive(Default)]
@@ -110,7 +108,6 @@ impl WatchTarget {
 
 /// Task runner that executes code blocks in Markdown sections
 pub struct Runner {
-    engine: Engine,
     exec: Executor,
     /// `imports` of the file most recently passed to `extract_sections`.
     imports: Vec<ImportSpec>,
@@ -139,11 +136,7 @@ struct Collected {
 impl Runner {
     /// Create a new Runner with the given configuration
     pub fn new(config: Config) -> Self {
-        let mut engine: Engine = Engine::default();
-        engine.load_builtin_module();
-
         Self {
-            engine,
             exec: Executor::new(config),
             imports: Vec::new(),
             file_default_task: None,

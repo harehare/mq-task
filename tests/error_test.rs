@@ -5,7 +5,6 @@ use rstest::rstest;
 
 #[rstest]
 #[case(Error::Markdown("m".into()), "Markdown error: m")]
-#[case(Error::Query("q".into()), "Query error: q")]
 #[case(Error::Execution("e".into()), "Execution error: e")]
 #[case(Error::Config("c".into()), "Config error: c")]
 #[case(Error::SectionNotFound("build".into()), "Section not found: build")]

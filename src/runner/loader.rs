@@ -6,9 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mq_lang::{DictMap, Ident, RuntimeValue, parse_markdown_input};
-
-use super::{Collected, Runner, SECTIONS_QUERY};
+use super::extract::{Document, RawBlock, RawSection};
+use super::{Collected, Runner};
 use crate::config::RuntimeConfig;
 use crate::error::{Error, Result};
 use crate::schedule::split_words;
@@ -59,10 +58,9 @@ impl Runner {
     /// Extract sections from Markdown content. Does not follow `imports`;
     /// use [`Runner::load_sections`] to load a file with its imports.
     pub fn extract_sections(&mut self, markdown: &str) -> Result<Vec<Section>> {
-        let input = parse_markdown_input(markdown)
-            .map_err(|e| Error::Markdown(format!("Failed to parse markdown: {}", e)))?;
+        let document = Document::parse(markdown)?;
 
-        let globals = match self.parse_global_meta(input.clone()) {
+        let globals = match self.parse_global_meta(&document) {
             Ok(globals) => globals,
             Err(e) => match self.collected.as_mut() {
                 Some(collected) => {
@@ -85,13 +83,7 @@ impl Runner {
             }
         }
 
-        let query = format!("{}\n | nodes | sections_with_code()", SECTIONS_QUERY);
-        let result = self
-            .engine
-            .eval(&query, input.into_iter())
-            .map_err(|e| Error::Query(format!("Failed to execute query: {}", e)))?;
-
-        let sections = self.parse_sections(result)?;
+        let sections = self.parse_sections(document.sections())?;
 
         Ok(sections)
     }
@@ -132,9 +124,7 @@ impl Runner {
         // Loading imports overwrote the document defaults; the main file's
         // own defaults apply at run time, so restore them.
         let markdown = self.load_markdown(path.as_ref())?;
-        let input = parse_markdown_input(&markdown)
-            .map_err(|e| Error::Markdown(format!("Failed to parse markdown: {}", e)))?;
-        let globals = self.parse_global_meta(input)?;
+        let globals = self.parse_global_meta(&Document::parse(&markdown)?)?;
         self.exec.global_env = globals.env;
         self.exec.global_dir = globals.dir;
         self.exec.global_dotenv = globals.dotenv;
@@ -236,26 +226,8 @@ impl Runner {
 
     /// Parse the document-wide `meta` block declared before the first
     /// heading, if any, into defaults for every task.
-    fn parse_global_meta(&mut self, input: Vec<RuntimeValue>) -> Result<Globals> {
-        let query = format!(
-            "{}\n | nodes | {{\"codes\": global_code_blocks()}}",
-            SECTIONS_QUERY
-        );
-        let result = self
-            .engine
-            .eval(&query, input.into_iter())
-            .map_err(|e| Error::Query(format!("Failed to execute query: {}", e)))?;
-
-        let codes = result
-            .into_iter()
-            .find_map(|value| match value {
-                RuntimeValue::Dict(dict) => dict.get(&Ident::from("codes")).and_then(|v| match v {
-                    RuntimeValue::Array(arr) => self.parse_code_blocks(arr).ok(),
-                    _ => None,
-                }),
-                _ => None,
-            })
-            .unwrap_or_default();
+    fn parse_global_meta(&mut self, document: &Document) -> Result<Globals> {
+        let codes = self.parse_code_blocks(document.preamble_codes());
 
         let meta = match codes.iter().find(|c| c.lang == "meta") {
             Some(block) => toml::from_str::<GlobalMeta>(&block.code)
@@ -298,49 +270,36 @@ impl Runner {
         })
     }
 
-    fn parse_sections(&mut self, result: mq_lang::RuntimeValues) -> Result<Vec<Section>> {
+    fn parse_sections(&mut self, raw: Vec<RawSection>) -> Result<Vec<Section>> {
         let mut sections = Vec::new();
 
-        for value in result.into_iter() {
-            if let RuntimeValue::Dict(dict) = value {
-                match self.parse_section(&dict) {
-                    Ok(section) => sections.push(section),
-                    Err(e) => match self.collected.as_mut() {
-                        Some(collected) => {
-                            if let Some(RuntimeValue::String(title)) =
-                                dict.get(&Ident::from("title"))
-                            {
-                                collected.failed.push(title.to_string());
-                            }
-                            collected.errors.push(e);
-                        }
-                        None => return Err(e),
-                    },
-                }
+        for raw in raw {
+            let title = raw.title.clone();
+            match self.parse_section(raw) {
+                Ok(section) => sections.push(section),
+                Err(e) => match self.collected.as_mut() {
+                    Some(collected) => {
+                        collected.failed.push(title);
+                        collected.errors.push(e);
+                    }
+                    None => return Err(e),
+                },
             }
         }
 
         Ok(sections)
     }
 
-    fn parse_section(&self, dict: &DictMap) -> Result<Section> {
-        let title = dict
-            .get(&Ident::from("title"))
-            .and_then(|v| match v {
-                RuntimeValue::String(s) => Some(s.to_string()),
-                _ => None,
-            })
-            .unwrap_or_default();
+    fn parse_section(&self, raw: RawSection) -> Result<Section> {
+        let RawSection {
+            title,
+            line,
+            codes,
+            description,
+        } = raw;
 
-        let all_codes_with_lines = dict
-            .get(&Ident::from("codes"))
-            .and_then(|v| match v {
-                RuntimeValue::Array(arr) => Some(self.parse_code_blocks_with_lines(arr)),
-                _ => None,
-            })
-            .unwrap_or_else(|| Ok(Vec::new()))?;
         let (all_codes, all_lines): (Vec<CodeBlock>, Vec<usize>) =
-            all_codes_with_lines.into_iter().unzip();
+            Self::runnable_blocks(codes).into_iter().unzip();
 
         let meta = match all_codes.iter().find(|c| c.lang == "meta") {
             Some(block) => toml::from_str::<TaskMeta>(&block.code).map_err(|e| {
@@ -405,21 +364,13 @@ impl Runner {
                 self.exec.config.has_runtime(&c.lang) || !DATA_LANGUAGES.contains(&c.lang.as_str())
             })
             .unzip();
-        let line = dict
-            .get(&Ident::from("line"))
-            .and_then(number_as_line)
-            .filter(|l| *l > 0);
+        let line = Some(line).filter(|l| *l > 0);
         // Positions are all or nothing: a block without one would shift the rest.
         let block_lines = if block_lines.iter().all(|l| *l > 0) {
             block_lines
         } else {
             Vec::new()
         };
-
-        let description = dict.get(&Ident::from("description")).and_then(|v| match v {
-            RuntimeValue::String(s) => Some(s.to_string()),
-            _ => None,
-        });
 
         Ok(Section {
             title,
@@ -455,64 +406,33 @@ impl Runner {
         })
     }
 
-    fn parse_code_blocks(&self, arr: &[RuntimeValue]) -> Result<Vec<CodeBlock>> {
-        Ok(self
-            .parse_code_blocks_with_lines(arr)?
+    /// The blocks of the preamble, without their lines.
+    fn parse_code_blocks(&self, raw: Vec<RawBlock>) -> Vec<CodeBlock> {
+        Self::runnable_blocks(raw)
             .into_iter()
             .map(|(block, _)| block)
-            .collect())
+            .collect()
     }
 
-    /// The code blocks with the line each starts on (0 when unknown).
-    fn parse_code_blocks_with_lines(
-        &self,
-        arr: &[RuntimeValue],
-    ) -> Result<Vec<(CodeBlock, usize)>> {
-        let mut blocks = Vec::new();
-
-        for item in arr {
-            if let RuntimeValue::Dict(dict) = item {
-                let lang = dict
-                    .get(&Ident::from("lang"))
-                    .and_then(|v| match v {
-                        RuntimeValue::String(s) => Some(s.to_string()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-
-                let code = dict
-                    .get(&Ident::from("code"))
-                    .and_then(|v| match v {
-                        RuntimeValue::String(s) => Some(s.to_string()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-
-                let no_run = dict.get(&Ident::from("info")).is_some_and(|v| match v {
-                    RuntimeValue::String(s) => s.split_whitespace().any(|w| w == NO_RUN),
-                    _ => false,
-                });
-                if no_run {
-                    continue;
-                }
-
-                let line = dict
-                    .get(&Ident::from("line"))
-                    .and_then(number_as_line)
-                    .unwrap_or(0);
-                blocks.push((CodeBlock { lang, code }, line));
-            }
-        }
-
-        Ok(blocks)
-    }
-}
-
-/// A line number from a query result.
-fn number_as_line(value: &RuntimeValue) -> Option<usize> {
-    match value {
-        RuntimeValue::Number(n) => usize::try_from(n.to_int()).ok(),
-        _ => None,
+    /// The code blocks that are not marked `no-run`, with the line each
+    /// starts on (0 when unknown).
+    fn runnable_blocks(raw: Vec<RawBlock>) -> Vec<(CodeBlock, usize)> {
+        raw.into_iter()
+            .filter(|b| {
+                !b.info
+                    .as_deref()
+                    .is_some_and(|info| info.split_whitespace().any(|w| w == NO_RUN))
+            })
+            .map(|b| {
+                (
+                    CodeBlock {
+                        lang: b.lang,
+                        code: b.code,
+                    },
+                    b.line,
+                )
+            })
+            .collect()
     }
 }
 

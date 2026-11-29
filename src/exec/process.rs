@@ -181,7 +181,17 @@ pub(super) fn pump<R: Read>(reader: R, stream: Stream, io: &TaskIo, keep: bool) 
     loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(e) => {
+                // The rest of the output is lost; say so instead of
+                // presenting what was read as the whole of it.
+                io.observer.output(
+                    io.name,
+                    Stream::Stderr,
+                    &format!("mq-task: stopped reading task output: {e}"),
+                );
+                break;
+            }
             Ok(_) => {
                 let text = String::from_utf8_lossy(&buf);
                 let line = text.trim_end_matches(['\n', '\r']);

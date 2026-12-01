@@ -14,7 +14,7 @@
 </div>
 
 `mq-task` is a task runner that executes code blocks in Markdown files based on section titles.
-It is implemented using [mq](https://github.com/harehare/mq), a jq-like command-line tool for Markdown processing, to parse and extract sections from Markdown documents.
+It parses Markdown with [mq-markdown](https://github.com/harehare/mq) and uses [mq](https://github.com/harehare/mq), a jq-like query language for Markdown, for `if` conditions and `vars` queries.
 
 ![demo](assets/demo.gif)
 

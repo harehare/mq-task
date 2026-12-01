@@ -132,3 +132,43 @@ fn sigterm_during_a_retry_delay_stops_promptly() {
     assert_eq!(status.code(), Some(143));
     assert!(start.elapsed() < Duration::from_secs(10));
 }
+
+/// A task that ignores SIGTERM and SIGINT must still be stopped by its
+/// `timeout`: after a short grace period it is killed outright (exit 124).
+#[test]
+fn a_task_that_ignores_termination_is_killed_when_its_timeout_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tasks.md"),
+        r#"
+## stubborn
+
+```meta
+timeout = "300ms"
+```
+
+```bash
+trap '' TERM INT HUP
+while true; do sleep 1; done
+```
+"#,
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let status = Command::new(env!("CARGO_BIN_EXE_mq-task"))
+        .args(["-f", "tasks.md", "stubborn"])
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+
+    assert_eq!(status.code(), Some(124));
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "took {:?}",
+        started.elapsed()
+    );
+}

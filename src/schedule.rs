@@ -201,14 +201,42 @@ pub fn loop_item_vars(section: &Section, index: usize, value: &str) -> Vec<(Stri
     vars
 }
 
+/// A directory as a glob prefix. Only the characters `glob` treats as syntax
+/// in a path component (`*`, `?`, `[`) are escaped; a lone `]` is already
+/// literal, and a Windows prefix such as `\\?\C:` is kept intact.
+fn literal_dir_pattern(dir: &Path) -> String {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in dir.components() {
+        match c {
+            Component::Normal(name) => {
+                let mut esc = String::new();
+                for ch in name.to_string_lossy().chars() {
+                    match ch {
+                        '*' | '?' | '[' => {
+                            esc.push('[');
+                            esc.push(ch);
+                            esc.push(']');
+                        }
+                        _ => esc.push(ch),
+                    }
+                }
+                out.push(esc);
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out.to_string_lossy().into_owned()
+}
+
 /// Expand a task's `for` into its iterations.
-fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Vec<Iteration> {
+fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Result<Vec<Iteration>> {
     let item = |index: usize, value: String| Iteration {
         vars: loop_item_vars(section, index, &value),
         label: value,
     };
 
-    match spec {
+    Ok(match spec {
         LoopSpec::List(items) => items
             .iter()
             .enumerate()
@@ -220,13 +248,20 @@ fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Vec<Ite
             for pattern in patterns {
                 let full = match dir {
                     Some(d) if !Path::new(pattern).is_absolute() => {
-                        d.join(pattern).to_string_lossy().into_owned()
+                        // The directory is a literal path, not pattern syntax.
+                        Path::new(&literal_dir_pattern(d))
+                            .join(pattern)
+                            .to_string_lossy()
+                            .into_owned()
                     }
                     _ => pattern.clone(),
                 };
-                let Ok(paths) = glob::glob(&full) else {
-                    continue;
-                };
+                let paths = glob::glob(&full).map_err(|e| {
+                    Error::Invalid(format!(
+                        "task '{}': invalid glob pattern '{}' in `for`: {}",
+                        section.title, pattern, e.msg
+                    ))
+                })?;
                 for path in paths.flatten() {
                     // Items are relative to the directory the task runs in.
                     let rel = dir.and_then(|d| path.strip_prefix(d).ok()).unwrap_or(&path);
@@ -275,7 +310,7 @@ fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Vec<Ite
                 })
                 .collect()
         }
-    }
+    })
 }
 
 /// Build the plan for `target`.
@@ -426,7 +461,7 @@ pub fn build_plan_in<'a>(
                 }
                 Some(spec) => {
                     let mut seen = HashSet::new();
-                    let items: Vec<_> = expand_loop(section, spec, self.ctx)
+                    let items: Vec<_> = expand_loop(section, spec, self.ctx)?
                         .into_iter()
                         .filter(|it| seen.insert(it.label.clone()))
                         .map(|it| (Some(it.label), it.vars))
@@ -1231,14 +1266,14 @@ mod tests {
     }
 
     #[test]
-    fn glob_loops_accept_absolute_patterns_and_ignore_invalid_ones() {
+    fn glob_loops_accept_absolute_patterns() {
         let dir = std::env::temp_dir().join(format!("mq-task-abs-glob-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "").unwrap();
 
         let pattern = dir.join("*.txt").to_string_lossy().into_owned();
-        let spec = LoopSpec::Glob(vec![pattern.clone(), "[".into()]);
+        let spec = LoopSpec::Glob(vec![pattern]);
         let sections = vec![with_code(looped("t", spec))];
         let plan = build_plan(&sections, "t", false).unwrap();
         assert_eq!(plan.nodes.len(), 1);
@@ -1247,6 +1282,39 @@ mod tests {
             format!("t[{}]", dir.join("a.txt").display())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_invalid_glob_in_a_loop_is_an_error_not_an_empty_loop() {
+        let spec = LoopSpec::Glob(vec!["src/[".into()]);
+        let sections = vec![with_code(looped("t", spec))];
+        let err = build_plan(&sections, "t", false).err().unwrap().to_string();
+        assert!(err.contains("task 't'"), "{err}");
+        assert!(err.contains("invalid glob pattern 'src/['"), "{err}");
+    }
+
+    #[test]
+    fn glob_loops_treat_the_working_directory_literally() {
+        let dir = std::env::temp_dir().join(format!("mq-task-br[{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "").unwrap();
+        let mut s = with_code(looped("t", LoopSpec::Glob(vec!["*.txt".into()])));
+        s.dir = Some(dir.clone());
+        let sections = vec![s];
+        let plan = build_plan(&sections, "t", false).unwrap();
+        assert_eq!(names(&plan), vec!["t[a.txt]"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn literal_dir_pattern_escapes_only_pattern_syntax() {
+        // Compare with `/` on every platform (Windows joins with `\`).
+        let p = |s: &str| literal_dir_pattern(Path::new(s)).replace('\\', "/");
+        assert_eq!(p("a/team]/b"), "a/team]/b");
+        assert_eq!(p("a/r[1/b*/c?"), "a/r[[]1/b[*]/c[?]");
+        #[cfg(windows)]
+        assert_eq!(p(r"\\?\C:\w[x"), "//?/C:/w[[]x");
     }
 
     #[test]

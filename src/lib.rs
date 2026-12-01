@@ -1,7 +1,8 @@
 //! mq_task - Markdown-based task runner
 //!
 //! mq_task is a task runner that executes code blocks in Markdown files based on section titles.
-//! It uses mq query language to parse and extract sections from Markdown documents.
+//! Sections are read with `mq-markdown`; the [mq](https://github.com/harehare/mq) query
+//! language evaluates `if` conditions and `vars` queries.
 
 pub mod cache;
 pub mod check;

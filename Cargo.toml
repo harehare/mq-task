@@ -26,7 +26,6 @@ colored = "3.1"
 crossterm = "0.29"
 ctrlc = "3.5"
 glob = "0.3.4"
-miette = {version = "7.6.0", features = ["fancy"]}
 mq-lang = "0.10.2"
 mq-markdown = "0.10.2"
 ratatui = "0.30"
@@ -66,3 +65,10 @@ tempfile = "3.27.0"
 pkg-fmt = "bin"
 pkg-url = "{ repo }/releases/download/v{ version }/mq-task-{ target }{ binary-ext }"
 
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"

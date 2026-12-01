@@ -141,3 +141,45 @@ exit 2
     assert!(stderr.contains("tasks.md:19"), "{stderr}");
     assert!(!stderr.contains("tasks.md:12"), "{stderr}");
 }
+
+#[test]
+fn invocation_dir_is_the_directory_mq_task_was_started_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::write(
+        dir.path().join("tasks.md"),
+        "## where\n\n```bash\necho \"$MX_INVOCATION_DIR\"\n```\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mq-task"))
+        .args(["-q", "where"])
+        .current_dir(&sub)
+        .env_remove("MX_INVOCATION_DIR")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let printed = String::from_utf8_lossy(&out.stdout);
+    let printed = std::fs::canonicalize(printed.trim()).unwrap();
+    assert_eq!(printed, std::fs::canonicalize(&sub).unwrap());
+}
+
+#[test]
+fn an_invalid_sources_glob_stops_the_task_instead_of_being_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tasks.md"),
+        "## t\n\n```meta\nsources = [\"src/[\"]\n```\n\n```bash\ntouch ran\n```\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mq-task"))
+        .args(["-f", "tasks.md", "t"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("invalid glob pattern 'src/['"), "{stderr}");
+    assert!(!dir.path().join("ran").exists());
+}

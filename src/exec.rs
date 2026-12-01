@@ -6,12 +6,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod process;
+mod script;
+
+pub(crate) use process::{ProcTree, wait_for};
+use process::{kill_task, pump, sleep_unless_cancelled};
+use script::write_temp_file;
 
 use crate::cache;
 use crate::condition::{self, CondContext};
@@ -22,6 +29,32 @@ use crate::schedule::{Deferred, loop_item_vars};
 use crate::section::{ParamDef, Section};
 use crate::util::closest;
 use crate::vars::{self, ShellCache, VarDef};
+
+/// Whether a task has to run.
+enum Freshness {
+    /// Nothing changed since it last succeeded; the reason is shown.
+    UpToDate(&'static str),
+    /// It runs; the fingerprint to record once it succeeds, if it has `sources`.
+    Stale(Option<String>),
+}
+
+/// Reject a malformed `sources` or `outputs` glob, which would otherwise be
+/// ignored and leave the task wrongly up to date.
+fn validate_globs(section: &Section) -> Result<()> {
+    for (what, patterns) in [("sources", &section.sources), ("outputs", &section.outputs)] {
+        for pattern in patterns {
+            // `!pattern` excludes files.
+            let glob = pattern.strip_prefix('!').unwrap_or(pattern);
+            glob::Pattern::new(glob).map_err(|e| {
+                Error::Invalid(format!(
+                    "task '{}': invalid glob pattern '{}' in `{}`: {}",
+                    section.title, pattern, what, e.msg
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
 
 /// Maps a signal-killed process to the shell convention `128 + signal`.
 fn exit_code_from_status(status: &ExitStatus) -> i32 {
@@ -651,45 +684,21 @@ impl Executor {
             }
         }
 
-        if self.use_cache
-            && !self.dry_run
-            && !section.status.is_empty()
-            && self
-                .status_is_up_to_date(section, p.args, &task_env, dir, io)
-                .map_err(fail)?
+        let fingerprint = match self
+            .check_freshness(p, &task_env, &full_env, dir, io)
+            .map_err(fail)?
         {
-            observer.status(
-                name,
-                &TaskStatus::Skipped {
-                    reason: "up to date (status)".into(),
-                },
-            );
-            return Ok(NodeOutcome::Skipped);
-        }
-        let fingerprint = (self.use_cache && !self.dry_run && !section.sources.is_empty())
-            .then(|| cache::fingerprint(section, &full_env, p.args, dir));
-        if let Some(fp) = &fingerprint
-            && cache::is_fresh_named(&self.cache_scope, name, section, fp, dir)
-        {
-            observer.status(
-                name,
-                &TaskStatus::Skipped {
-                    reason: "up to date".into(),
-                },
-            );
-            return Ok(NodeOutcome::Skipped);
-        }
-
-        if self.check_only {
-            let reason = if !section.status.is_empty() {
-                "a `status` command failed"
-            } else if !section.sources.is_empty() {
-                "sources changed, outputs are missing or it has not run yet"
-            } else {
-                "no `sources` or `status`, so it always runs"
-            };
-            return Err(fail(Error::OutOfDate(reason.to_string())));
-        }
+            Freshness::UpToDate(reason) => {
+                observer.status(
+                    name,
+                    &TaskStatus::Skipped {
+                        reason: reason.into(),
+                    },
+                );
+                return Ok(NodeOutcome::Skipped);
+            }
+            Freshness::Stale(fingerprint) => fingerprint,
+        };
 
         let items: Option<Vec<String>> =
             p.loop_source.map(|source| source_items(&task_env, source));
@@ -710,10 +719,83 @@ impl Executor {
         }
 
         let started = Instant::now();
+        let output = self
+            .run_body(p, &task_env, items.as_deref(), fingerprint.as_deref(), io)
+            .map_err(fail)?;
+        observer.status(
+            name,
+            &TaskStatus::Succeeded {
+                elapsed: started.elapsed(),
+            },
+        );
+
+        let output = io
+            .capture
+            .then(|| output.trim_end_matches(['\n', '\r']).to_string());
+        Ok(NodeOutcome::Done { output })
+    }
+
+    /// Whether the task can be skipped because its `status` commands pass or
+    /// its `sources` and `outputs` are unchanged. With `--status` a task that
+    /// would run is an error instead.
+    fn check_freshness(
+        &self,
+        p: &NodeParams,
+        task_env: &[(String, String)],
+        full_env: &[(String, String)],
+        dir: Option<&Path>,
+        io: &TaskIo,
+    ) -> Result<Freshness> {
+        let section = p.section;
+        let checking = self.use_cache && !self.dry_run;
+
+        if checking {
+            validate_globs(section)?;
+        }
+        if checking
+            && !section.status.is_empty()
+            && self.status_is_up_to_date(section, p.args, task_env, dir, io)?
+        {
+            return Ok(Freshness::UpToDate("up to date (status)"));
+        }
+        let fingerprint = (checking && !section.sources.is_empty())
+            .then(|| cache::fingerprint(section, full_env, p.args, dir));
+        if let Some(fp) = &fingerprint
+            && cache::is_fresh_named(&self.cache_scope, p.label, section, fp, dir)
+        {
+            return Ok(Freshness::UpToDate("up to date"));
+        }
+
+        if self.check_only {
+            let reason = if !section.status.is_empty() {
+                "a `status` command failed"
+            } else if !section.sources.is_empty() {
+                "sources changed, outputs are missing or it has not run yet"
+            } else {
+                "no `sources` or `status`, so it always runs"
+            };
+            return Err(Error::OutOfDate(reason.to_string()));
+        }
+        Ok(Freshness::Stale(fingerprint))
+    }
+
+    /// Run the task's code (once per loop item, with retries), then its
+    /// deferred tasks, and remember the fingerprint on success. Returns the
+    /// captured output.
+    fn run_body(
+        &self,
+        p: &NodeParams,
+        task_env: &[(String, String)],
+        items: Option<&[String]>,
+        fingerprint: Option<&str>,
+        io: &TaskIo,
+    ) -> Result<String> {
+        let section = p.section;
+        let name = p.label;
         let mut ignored = false;
-        let result = match &items {
-            Some(items) => self.run_items(p, &task_env, items, io),
-            None => self.run_with_retries(p, &task_env, io),
+        let result = match items {
+            Some(items) => self.run_items(p, task_env, items, io),
+            None => self.run_with_retries(p, task_env, io),
         };
         let body = match result {
             // Only runtime failures are ignorable; cancellation and
@@ -742,27 +824,16 @@ impl Executor {
         };
         let output = match (body, deferred) {
             (Ok(out), Ok(())) => out,
-            (Err(e), _) | (Ok(_), Err(e)) => return Err(fail(e)),
+            (Err(e), _) | (Ok(_), Err(e)) => return Err(e),
         };
 
         // A failure that was ignored must not be remembered as up to date.
-        if let Some(fp) = &fingerprint
+        if let Some(fp) = fingerprint
             && !ignored
         {
             cache::record(&self.cache_scope, name, fp);
         }
-
-        observer.status(
-            name,
-            &TaskStatus::Succeeded {
-                elapsed: started.elapsed(),
-            },
-        );
-
-        let output = io
-            .capture
-            .then(|| output.trim_end_matches(['\n', '\r']).to_string());
-        Ok(NodeOutcome::Done { output })
+        Ok(output)
     }
 
     /// The `requires` names that are unset or empty in `env` (the variables
@@ -1164,200 +1235,6 @@ impl Executor {
     }
 }
 
-/// How to reach everything a task started, so that stopping it does not leave
-/// grandchildren behind.
-pub(crate) struct ProcTree {
-    /// The task leads its own process group (Unix) or console process group
-    /// (Windows) and no longer shares the terminal's Ctrl+C.
-    own_group: bool,
-    /// Windows: the Job Object holding the task's processes.
-    #[cfg(windows)]
-    job: Option<crate::winproc::Job>,
-}
-
-impl ProcTree {
-    /// Set `command` up to run in its own group when `own_group`.
-    pub(crate) fn prepare(command: &mut Command, own_group: bool) {
-        if !own_group {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // Created suspended: `attach` puts it in its Job Object and
-            // resumes it, so nothing it starts can escape the job.
-            command.creation_flags(
-                crate::winproc::CREATE_NEW_PROCESS_GROUP | crate::winproc::CREATE_SUSPENDED,
-            );
-        }
-    }
-
-    /// Track the freshly spawned `child`. On Windows a child with its own
-    /// group was created suspended: it joins its Job Object first and only
-    /// then starts running.
-    pub(crate) fn attach(child: &mut std::process::Child, own_group: bool) -> Result<Self> {
-        #[cfg(windows)]
-        {
-            let job = own_group
-                .then(|| crate::winproc::Job::with_child(child))
-                .flatten();
-            if own_group && !crate::winproc::resume_process(child.id()) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Error::Execution(
-                    "Failed to start the process after creating it".to_string(),
-                ));
-            }
-            Ok(ProcTree { own_group, job })
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = child;
-            Ok(ProcTree { own_group })
-        }
-    }
-
-    /// Whether this task is cut off from the terminal's Ctrl+C.
-    pub(crate) fn is_detached(&self) -> bool {
-        self.own_group
-    }
-
-    /// Stop everything still running in the tree.
-    fn sweep(&self, #[allow(unused_variables)] child: &std::process::Child) {
-        #[cfg(unix)]
-        if self.own_group {
-            // SAFETY: plain signal delivery to a process group we created.
-            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-        }
-        #[cfg(windows)]
-        if let Some(job) = &self.job {
-            job.terminate();
-        }
-    }
-}
-
-/// Terminate a task: ask politely first (SIGTERM, or Ctrl+Break on Windows),
-/// then force it after a short grace period. With its own group the whole
-/// tree goes; otherwise only the direct child is signalled.
-fn kill_task(child: &mut std::process::Child, tree: &ProcTree) {
-    const GRACE: Duration = Duration::from_millis(300);
-
-    #[cfg(unix)]
-    {
-        let pid = child.id() as libc::pid_t;
-        // SAFETY: plain signal delivery to a process (group) we started.
-        unsafe {
-            if tree.own_group {
-                libc::killpg(pid, libc::SIGTERM);
-            } else {
-                libc::kill(pid, libc::SIGTERM);
-            }
-        }
-    }
-    #[cfg(windows)]
-    if tree.own_group {
-        // Without a console the event cannot be delivered; the forced stop
-        // below still happens.
-        crate::winproc::ctrl_break(child.id());
-    }
-    #[cfg(not(any(unix, windows)))]
-    let _ = child.kill();
-
-    let grace_end = Instant::now() + GRACE;
-    while Instant::now() < grace_end {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            // The leader exited; sweep any stragglers in its tree.
-            tree.sweep(child);
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    tree.sweep(child);
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Wait for `child`, killing it on cancellation or deadline expiry.
-pub(crate) fn wait_for(
-    child: &mut std::process::Child,
-    io: &TaskIo,
-    tree: &ProcTree,
-) -> Result<ExitStatus> {
-    let mut nap = Duration::from_millis(1);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(e) => {
-                return Err(Error::Execution(format!(
-                    "Failed to wait for process: {}",
-                    e
-                )));
-            }
-        }
-        // A task in its own group no longer receives the terminal's Ctrl+C,
-        // so forward it. SIGTERM/SIGHUP never reach the task at all, whether
-        // or not it has its own group, so they are always forwarded.
-        let interrupted = !io.shielded
-            && ((tree.is_detached() && crate::INTERRUPTED.load(Ordering::SeqCst))
-                || crate::signal::terminated());
-        if io.cancel.load(Ordering::SeqCst) || interrupted {
-            kill_task(child, tree);
-            return Err(Error::Cancelled);
-        }
-        if let Some(deadline) = io.deadline
-            && Instant::now() >= deadline
-        {
-            kill_task(child, tree);
-            return Err(Error::Timeout(io.name.to_string()));
-        }
-        std::thread::sleep(nap);
-        nap = (nap * 2).min(Duration::from_millis(20));
-    }
-}
-
-/// Forward each line of `reader` to the observer; optionally keep a copy.
-fn pump<R: Read>(reader: R, stream: Stream, io: &TaskIo, keep: bool) -> String {
-    let mut reader = BufReader::new(reader);
-    let mut buf = Vec::new();
-    let mut kept = String::new();
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&buf);
-                let line = text.trim_end_matches(['\n', '\r']);
-                io.observer.output(io.name, stream, line);
-                if keep {
-                    kept.push_str(line);
-                    kept.push('\n');
-                }
-            }
-        }
-    }
-    kept
-}
-
-/// Sleep for `delay`, returning false early if `cancel` was raised or, when
-/// `watch_signal`, a termination signal arrived.
-fn sleep_unless_cancelled(delay: Duration, cancel: &AtomicBool, watch_signal: bool) -> bool {
-    let stopped = || cancel.load(Ordering::SeqCst) || (watch_signal && crate::signal::terminated());
-    let end = Instant::now() + delay;
-    while Instant::now() < end {
-        if stopped() {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20).min(end - Instant::now()));
-    }
-    !stopped()
-}
-
 /// Whether `name` could be a parameter name (`region`, `build-type`).
 fn is_param_name(name: &str) -> bool {
     let mut chars = name.chars();
@@ -1374,81 +1251,6 @@ fn is_retriable(e: &Error) -> bool {
         e,
         Error::ExecutionFailed(_) | Error::Timeout(_) | Error::Execution(_)
     )
-}
-
-/// The bytes written for a script. Windows PowerShell reads a file without a
-/// byte-order mark in the system ANSI code page, which corrupts non-ASCII
-/// text, so its scripts get a UTF-8 BOM. Other interpreters are unchanged.
-fn script_bytes(lang: &str, code: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(code.len() + 3);
-    if lang == "powershell" {
-        bytes.extend_from_slice(b"\xEF\xBB\xBF");
-    }
-    bytes.extend_from_slice(code.as_bytes());
-    bytes
-}
-
-fn write_temp_file(lang: &str, code: &str) -> Result<PathBuf> {
-    let file_ext = match lang {
-        "go" | "golang" => "go",
-        "python" => "py",
-        "ruby" => "rb",
-        "javascript" | "js" => "js",
-        "typescript" | "ts" => "ts",
-        "powershell" | "pwsh" => "ps1",
-        "cmd" => "cmd",
-        _ => lang,
-    };
-
-    // Nanosecond timestamps alone can collide under concurrent execution
-    // (clock resolution varies by platform), so mix in the process id and a
-    // per-process counter.
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = format!(
-        "mx_temp_{}_{}_{}.{}",
-        timestamp,
-        std::process::id(),
-        counter,
-        file_ext
-    );
-    let temp_file = std::env::temp_dir().join(file_name);
-    // Owner-only from creation: state files hold the whole environment.
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(&temp_file)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, &script_bytes(lang, code)))
-        .map_err(|e| {
-            fs::remove_file(&temp_file).ok();
-            Error::Execution(format!("Failed to write temp file: {}", e))
-        })?;
-    Ok(temp_file)
-}
-
-#[cfg(test)]
-mod script_bytes_tests {
-    use super::script_bytes;
-
-    #[test]
-    fn windows_powershell_scripts_start_with_a_utf8_bom() {
-        let bytes = script_bytes("powershell", "Get-Content './café.txt'");
-        assert_eq!(&bytes[..3], b"\xEF\xBB\xBF");
-        assert_eq!(&bytes[3..], "Get-Content './café.txt'".as_bytes());
-    }
-
-    #[test]
-    fn other_interpreters_are_written_unchanged() {
-        for lang in ["sh", "bash", "pwsh", "cmd", "python"] {
-            assert_eq!(script_bytes(lang, "é"), "é".as_bytes(), "{lang}");
-        }
-    }
 }
 
 #[cfg(test)]

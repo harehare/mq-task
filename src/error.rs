@@ -12,10 +12,6 @@ pub enum Error {
     #[error("Markdown error: {0}")]
     Markdown(String),
 
-    /// Error executing mq query
-    #[error("Query error: {0}")]
-    Query(String),
-
     /// Error executing code block
     #[error("Execution error: {0}")]
     Execution(String),

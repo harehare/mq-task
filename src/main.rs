@@ -1082,10 +1082,16 @@ fn locate_task_file(
     relative: &mut [&mut Option<PathBuf>],
     quiet: bool,
 ) -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    // Tasks run in the task file's directory; keep the original one available.
+    // An existing value wins so that nested `mq-task` calls keep the outermost.
+    if std::env::var_os("MX_INVOCATION_DIR").is_none() {
+        // SAFETY: called on the main thread before any task process or thread starts.
+        unsafe { std::env::set_var("MX_INVOCATION_DIR", &cwd) };
+    }
     if let Some(file) = file {
         return Ok(file);
     }
-    let cwd = std::env::current_dir()?;
     let found = mq_task::discover::find_task_file(&cwd)
         .ok_or_else(|| Error::NoTaskFile(cwd.display().to_string()))?;
     let (dir, name) = match (found.parent(), found.file_name()) {

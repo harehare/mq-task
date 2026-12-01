@@ -220,7 +220,12 @@ fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Result<
             for pattern in patterns {
                 let full = match dir {
                     Some(d) if !Path::new(pattern).is_absolute() => {
-                        d.join(pattern).to_string_lossy().into_owned()
+                        // The directory is a literal path, not pattern syntax.
+                        let prefix = glob::Pattern::escape(&d.to_string_lossy());
+                        Path::new(&prefix)
+                            .join(pattern)
+                            .to_string_lossy()
+                            .into_owned()
                     }
                     _ => pattern.clone(),
                 };
@@ -1259,6 +1264,20 @@ mod tests {
         let err = build_plan(&sections, "t", false).err().unwrap().to_string();
         assert!(err.contains("task 't'"), "{err}");
         assert!(err.contains("invalid glob pattern 'src/['"), "{err}");
+    }
+
+    #[test]
+    fn glob_loops_treat_the_working_directory_literally() {
+        let dir = std::env::temp_dir().join(format!("mq-task-br[{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "").unwrap();
+        let mut s = with_code(looped("t", LoopSpec::Glob(vec!["*.txt".into()])));
+        s.dir = Some(dir.clone());
+        let sections = vec![s];
+        let plan = build_plan(&sections, "t", false).unwrap();
+        assert_eq!(names(&plan), vec!["t[a.txt]"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

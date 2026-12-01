@@ -201,6 +201,34 @@ pub fn loop_item_vars(section: &Section, index: usize, value: &str) -> Vec<(Stri
     vars
 }
 
+/// A directory as a glob prefix. Only the characters `glob` treats as syntax
+/// in a path component (`*`, `?`, `[`) are escaped; a lone `]` is already
+/// literal, and a Windows prefix such as `\\?\C:` is kept intact.
+fn literal_dir_pattern(dir: &Path) -> String {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in dir.components() {
+        match c {
+            Component::Normal(name) => {
+                let mut esc = String::new();
+                for ch in name.to_string_lossy().chars() {
+                    match ch {
+                        '*' | '?' | '[' => {
+                            esc.push('[');
+                            esc.push(ch);
+                            esc.push(']');
+                        }
+                        _ => esc.push(ch),
+                    }
+                }
+                out.push(esc);
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out.to_string_lossy().into_owned()
+}
+
 /// Expand a task's `for` into its iterations.
 fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Result<Vec<Iteration>> {
     let item = |index: usize, value: String| Iteration {
@@ -221,8 +249,7 @@ fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Result<
                 let full = match dir {
                     Some(d) if !Path::new(pattern).is_absolute() => {
                         // The directory is a literal path, not pattern syntax.
-                        let prefix = glob::Pattern::escape(&d.to_string_lossy());
-                        Path::new(&prefix)
+                        Path::new(&literal_dir_pattern(d))
                             .join(pattern)
                             .to_string_lossy()
                             .into_owned()
@@ -1278,6 +1305,15 @@ mod tests {
         let plan = build_plan(&sections, "t", false).unwrap();
         assert_eq!(names(&plan), vec!["t[a.txt]"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn literal_dir_pattern_escapes_only_pattern_syntax() {
+        let p = |s: &str| literal_dir_pattern(Path::new(s));
+        assert_eq!(p("a/team]/b"), "a/team]/b");
+        assert_eq!(p("a/r[1/b*/c?"), "a/r[[]1/b[*]/c[?]");
+        #[cfg(windows)]
+        assert_eq!(p(r"\\?\C:\w[x"), r"\\?\C:\w[[]x");
     }
 
     #[test]

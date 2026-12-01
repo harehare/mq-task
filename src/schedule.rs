@@ -1309,11 +1309,12 @@ mod tests {
 
     #[test]
     fn literal_dir_pattern_escapes_only_pattern_syntax() {
-        let p = |s: &str| literal_dir_pattern(Path::new(s));
+        // Compare with `/` on every platform (Windows joins with `\`).
+        let p = |s: &str| literal_dir_pattern(Path::new(s)).replace('\\', "/");
         assert_eq!(p("a/team]/b"), "a/team]/b");
         assert_eq!(p("a/r[1/b*/c?"), "a/r[[]1/b[*]/c[?]");
         #[cfg(windows)]
-        assert_eq!(p(r"\\?\C:\w[x"), r"\\?\C:\w[[]x");
+        assert_eq!(p(r"\\?\C:\w[x"), "//?/C:/w[[]x");
     }
 
     #[test]

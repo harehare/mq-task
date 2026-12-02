@@ -1339,6 +1339,80 @@ true
     assert!(!out.status.success());
 }
 
+#[test]
+fn bad_arguments_fail_before_dependencies_run() {
+    let dir = workdir("params-before-deps");
+    write(
+        &dir,
+        "tasks.md",
+        r#"
+## build
+
+```bash
+echo building
+```
+
+## deploy
+
+```meta
+depends = ["build", "notify channel=ops"]
+params = [{ name = "env", choices = ["staging", "prod"] }]
+```
+
+```bash
+echo "deploy $MX_PARAM_ENV"
+```
+
+## notify
+
+```meta
+params = ["channel"]
+```
+
+```bash
+echo "notify $MX_PARAM_CHANNEL"
+```
+
+## announce
+
+```meta
+depends = ["build", "notify"]
+```
+
+```bash
+echo announced
+```
+"#,
+    );
+    for args in [
+        &["deploy"][..],
+        &["deploy", "--", "prd"],
+        &["deploy", "--", "regoin=eu"],
+        &["announce"],
+    ] {
+        let mut full = vec!["-f", "tasks.md"];
+        full.extend_from_slice(args);
+        let out = mq_task(&dir, &full);
+        assert!(!out.status.success(), "{:?}", args);
+        assert!(stderr(&out).contains("parameter"), "{}", stderr(&out));
+        assert!(
+            !stdout(&out).contains("building"),
+            "{:?}: {}",
+            args,
+            stdout(&out)
+        );
+    }
+
+    let out = mq_task(&dir, &["-f", "tasks.md", "deploy", "--", "env=prod"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("building") && text.contains("notify ops") && text.contains("deploy prod"),
+        "{}",
+        text
+    );
+}
+
 /// Run `mq-task` with `input` written to its stdin.
 fn mq_task_stdin(dir: &Path, args: &[&str], input: &str) -> Output {
     use std::io::Write;

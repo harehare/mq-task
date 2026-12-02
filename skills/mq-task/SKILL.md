@@ -60,8 +60,6 @@ mq-task deploy -- region=eu            # omitted params use their default
 - Inside the task, the values are `MX_PARAM_<NAME>`.
 - Use `--env KEY=VALUE` (repeatable) for extra environment variables and `--dir <path>` for the working directory.
 
-Check the params against `list --json` before running: a missing required param is reported only when its task is reached, after its `depends` have already run.
-
 ## 4. Choose how to run
 
 | Situation | Command |

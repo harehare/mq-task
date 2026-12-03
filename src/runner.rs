@@ -331,6 +331,25 @@ impl Runner {
                 plan.nodes[id].requested = true;
             }
         }
+        // A missing or invalid argument fails the run before anything runs,
+        // not once the task is reached after its dependencies.
+        for node in plan.nodes.iter().filter(|n| n.skip.is_none()) {
+            let args = if node.requested {
+                &opts.args
+            } else {
+                &node.args
+            };
+            Executor::bind_params(&node.section.params, args, &node.section.title)?;
+            // Cleanup runs after the body; a bad argument found only then
+            // would leave whatever the body started behind.
+            for deferred in &node.defers {
+                Executor::bind_params(
+                    &deferred.section.params,
+                    &deferred.args,
+                    &deferred.section.title,
+                )?;
+            }
+        }
 
         let wants_parallel = explicit_parallel || plan.nodes.iter().any(|n| n.section.parallel);
         // Dry-run output goes straight to stdout; keep it ordered.

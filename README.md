@@ -122,6 +122,7 @@ mq-task init                     # write a starter tasks.md
 - [Quick Start](https://task.mqlang.org/book/start/quickstart.html) and [Configuration](https://task.mqlang.org/book/start/configuration.html) (`mq-task.toml`, runtimes)
 - [Guide](https://task.mqlang.org/book/guide/tasks.html), [meta keys](https://task.mqlang.org/book/reference/meta.html), [CLI](https://task.mqlang.org/book/reference/cli.html) and [exit codes](https://task.mqlang.org/book/reference/exit-codes.html)
 - [Coming from `just` or Task](https://task.mqlang.org/book/start/migrating.html)
+- [Agent skill](skills/mq-task/SKILL.md) for AI coding agents (copy it to `.claude/skills/mq-task/`)
 
 ## License
 

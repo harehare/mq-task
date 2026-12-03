@@ -340,6 +340,15 @@ impl Runner {
                 &node.args
             };
             Executor::bind_params(&node.section.params, args, &node.section.title)?;
+            // Cleanup runs after the body; a bad argument found only then
+            // would leave whatever the body started behind.
+            for deferred in &node.defers {
+                Executor::bind_params(
+                    &deferred.section.params,
+                    &deferred.args,
+                    &deferred.section.title,
+                )?;
+            }
         }
 
         let wants_parallel = explicit_parallel || plan.nodes.iter().any(|n| n.section.parallel);

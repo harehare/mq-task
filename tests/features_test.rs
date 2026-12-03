@@ -1413,6 +1413,82 @@ echo announced
     );
 }
 
+#[test]
+fn bad_deferred_arguments_fail_before_anything_runs() {
+    let dir = workdir("deferred-params-before-run");
+    write(
+        &dir,
+        "tasks.md",
+        r#"
+## build
+
+```bash
+echo building
+```
+
+## integration
+
+```meta
+depends = ["build"]
+defer = ["cleanup"]
+```
+
+```bash
+echo started
+```
+
+## typo
+
+```meta
+defer = ["cleanup projct=app"]
+```
+
+```bash
+echo started
+```
+
+## ok
+
+```meta
+defer = ["cleanup project=app"]
+```
+
+```bash
+echo started
+```
+
+## cleanup
+
+```meta
+params = ["project"]
+```
+
+```bash
+echo "cleanup $MX_PARAM_PROJECT"
+```
+"#,
+    );
+    for task in ["integration", "typo"] {
+        let out = mq_task(&dir, &["-f", "tasks.md", task]);
+        assert!(!out.status.success(), "{task}");
+        assert!(stderr(&out).contains("parameter"), "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(
+            !text.contains("building") && !text.contains("started"),
+            "{task}: {text}"
+        );
+    }
+
+    let out = mq_task(&dir, &["-f", "tasks.md", "ok"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("started") && text.contains("cleanup app"),
+        "{}",
+        text
+    );
+}
+
 /// Run `mq-task` with `input` written to its stdin.
 fn mq_task_stdin(dir: &Path, args: &[&str], input: &str) -> Output {
     use std::io::Write;

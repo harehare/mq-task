@@ -183,3 +183,53 @@ fn an_invalid_sources_glob_stops_the_task_instead_of_being_ignored() {
     assert!(stderr.contains("invalid glob pattern 'src/['"), "{stderr}");
     assert!(!dir.path().join("ran").exists());
 }
+
+const CHECK_TASKS: &str = "## run
+
+```bash
+true
+```
+
+## deploy
+
+```meta
+depends = [\"nope\"]
+```
+
+```bash
+true
+```
+";
+
+#[test]
+fn check_findings_become_github_annotations_on_their_task() {
+    let (out, stdout, _) = run(CHECK_TASKS, &["check"], true);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout.contains("::error file=tasks.md,line=7,title=mq-task check::task 'deploy': "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("::warning file=tasks.md,line=1,title=mq-task check::task 'run': "),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn check_json_carries_locations_and_no_annotations() {
+    let (_, stdout, _) = run(CHECK_TASKS, &["check", "--json"], true);
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
+    let deploy = value["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["task"] == "deploy")
+        .unwrap();
+    assert_eq!(deploy["at"], "tasks.md:7");
+}
+
+#[test]
+fn check_prints_no_annotations_outside_github_actions() {
+    let (_, stdout, _) = run(CHECK_TASKS, &["check"], false);
+    assert!(!stdout.contains("::error"), "{stdout}");
+}

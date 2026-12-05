@@ -26,7 +26,7 @@ When a code block fails, the message also gives the line of its fence in the tas
 Error: Task exited with status code 3 (in task 'build', tasks.md:21)
 ```
 
-In GitHub Actions the annotation `mq-task` prints carries the same `file` and `line`, so the error appears on that line of the Markdown in the pull request.
+In GitHub Actions the annotation `mq-task` prints carries the same `file` and `line`, so the error appears on that line of the Markdown in the pull request. Output is colored there too, as the Actions log renders ANSI colors; set `NO_COLOR=1` (or `CLICOLOR=0`) to turn that off.
 
 ## Signals
 

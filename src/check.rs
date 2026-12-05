@@ -31,6 +31,9 @@ pub struct Diagnostic {
     /// The task it concerns, when there is one.
     pub task: Option<String>,
     pub message: String,
+    /// Where the problem is, as `file:line`, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 impl Diagnostic {
@@ -39,6 +42,7 @@ impl Diagnostic {
             severity: Severity::Error,
             task: task.map(str::to_string),
             message: message.into(),
+            at: None,
         }
     }
 
@@ -104,6 +108,19 @@ pub fn check_file(runner: &mut Runner, path: &Path, reserved: &[String]) -> Repo
                 None,
                 format!("`default_task` names unknown task '{}'{}", task, hint),
             ));
+        }
+    }
+    // Point each task's problems at its heading.
+    for d in diagnostics.iter_mut().filter(|d| d.at.is_none()) {
+        let Some(section) = d
+            .task
+            .as_deref()
+            .and_then(|t| sections.iter().find(|s| s.title == t))
+        else {
+            continue;
+        };
+        if let (Some(file), Some(line)) = (&section.file, section.line) {
+            d.at = Some(format!("{}:{}", file.display(), line));
         }
     }
     // Errors first, each group in the order found.

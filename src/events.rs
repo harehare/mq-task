@@ -210,7 +210,7 @@ impl ConsoleObserver {
     pub fn grouped() -> Self {
         Self {
             group: true,
-            github: std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true"),
+            github: crate::util::github_actions(),
             ..Self::new()
         }
     }

@@ -11,9 +11,10 @@ mod loader;
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::events::{ConsoleObserver, FailureTracker, OutputMode, RunObserver};
+use crate::events::{ConsoleObserver, FailureTracker, NullObserver, OutputMode, RunObserver};
 use crate::exec::Executor;
 use crate::graph::{self, GraphFormat};
+use crate::report::{ReportRecorder, ReportTargets};
 use crate::schedule::{self, PlanContext, ScheduleOptions, build_plan_in};
 use crate::section::{ImportSpec, Section};
 
@@ -44,6 +45,8 @@ pub struct RunOptions {
     pub timings: bool,
     /// Run only the requested tasks, not their `depends`
     pub no_deps: bool,
+    /// Where to write a report of the run when it ends ([`crate::report`])
+    pub report: ReportTargets,
 }
 
 /// Whether one task would run, as reported by [`Runner::task_states`].
@@ -312,6 +315,28 @@ impl Runner {
         tasks: &[String],
         opts: RunOptions,
     ) -> Result<()> {
+        let report = opts.report.clone();
+        let mut reported = false;
+        let result = self.run_tasks_reported(markdown_path, tasks, opts, &mut reported);
+        // Failed before any task ran (bad arguments, unknown task): CI still
+        // gets a report saying so.
+        if !report.is_empty() && !reported && result.is_err() {
+            let recorder = ReportRecorder::new(Arc::new(NullObserver), None);
+            let run = recorder.report(tasks, &result, std::time::Duration::ZERO);
+            if let Err(err) = report.write(&run) {
+                eprintln!("could not write the report: {}", err);
+            }
+        }
+        result
+    }
+
+    fn run_tasks_reported<P: AsRef<Path>>(
+        &mut self,
+        markdown_path: P,
+        tasks: &[String],
+        opts: RunOptions,
+        reported: &mut bool,
+    ) -> Result<()> {
         if tasks.len() > 1 && !opts.args.is_empty() {
             return Err(Error::Invalid(
                 "arguments after `--` can only be given to a single task".to_string(),
@@ -399,6 +424,15 @@ impl Runner {
                 })
             }
         };
+        // `--report` listens in on everything the terminal is told.
+        let recorder = (!opts.report.is_empty()).then(|| {
+            let hidden = aggregate.then(|| plan.nodes[plan.root()].section.title.clone());
+            Arc::new(ReportRecorder::new(observer.clone(), hidden))
+        });
+        let observer: Arc<dyn RunObserver> = match &recorder {
+            Some(recorder) => recorder.clone(),
+            None => observer,
+        };
         observer.plan(&names);
         observer.graph(&plan.edges());
         let no_cancel = AtomicBool::new(false);
@@ -419,8 +453,9 @@ impl Runner {
                 observer: &tracker,
             },
         );
-        observer.finished(started.elapsed());
-        result.map_err(|err| match tracker.first_failure() {
+        let elapsed = started.elapsed();
+        observer.finished(elapsed);
+        let result = result.map_err(|err| match tracker.first_failure() {
             Some(task) => {
                 let err = err.in_task(&task);
                 // Say where in the task file the failing block is written.
@@ -436,7 +471,18 @@ impl Runner {
                 }
             }
             None => err,
-        })
+        });
+        if let Some(recorder) = &recorder {
+            *reported = true;
+            let written = opts.report.write(&recorder.report(tasks, &result, elapsed));
+            // A failed run's own error matters more than the report's.
+            match written {
+                Err(err) if result.is_ok() => return Err(err),
+                Err(err) => eprintln!("could not write the report: {}", err),
+                Ok(()) => {}
+            }
+        }
+        result
     }
 
     /// The file's sections and the task to plan for running `tasks`. For

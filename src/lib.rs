@@ -13,6 +13,7 @@ pub mod error;
 pub mod events;
 pub mod exec;
 pub mod graph;
+pub mod report;
 pub mod runner;
 pub mod schedule;
 pub mod section;

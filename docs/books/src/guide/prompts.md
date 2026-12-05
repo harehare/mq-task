@@ -19,7 +19,8 @@ $ mq-task deploy
 ? Deploy to production? [y/N] y
 ```
 
-- `y` or `yes` (any case) confirms; anything else, including end of input, declines and fails the task with exit code `1`.
+- `y` or `yes` (any case) confirms; anything else declines and fails the task with exit code `1`.
+- End of input (an empty stdin, as in CI, or `< /dev/null`) means nobody can answer: the task fails with a message asking for `--yes`, not as declined.
 - `--yes`/`-y` answers yes to every prompt, for scripts and CI. `echo y | mq-task deploy` works too.
 - The question is asked after the task's `if` and up-to-date checks, so a skipped task never prompts.
 - A [looped](loops.md) task is confirmed once, not once per item.

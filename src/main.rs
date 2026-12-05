@@ -82,6 +82,15 @@ struct RunFlags {
     #[arg(long)]
     no_deps: bool,
 
+    /// Write a JSON report of the run (each task's outcome and time) to FILE
+    #[arg(long, value_name = "FILE", env = "MQ_TASK_REPORT")]
+    report: Option<PathBuf>,
+
+    /// Append a summary table of the run to $GITHUB_STEP_SUMMARY
+    /// (GitHub Actions' job summary)
+    #[arg(long)]
+    step_summary: bool,
+
     /// Report whether the tasks are up to date instead of running them
     /// (exit code 1 when any would run)
     #[arg(long)]
@@ -423,7 +432,10 @@ fn dispatch(cli: Cli) -> Result<()> {
             run,
             args,
         }) => {
-            let file = locate_task_file(file, &mut [&mut config, &mut dir], run.quiet)?;
+            let mut run = run;
+            let quiet = run.quiet;
+            let file =
+                locate_task_file(file, &mut [&mut config, &mut dir, &mut run.report], quiet)?;
             run_task(RunRequest {
                 file,
                 tasks: task,
@@ -486,8 +498,12 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Commands::Completions { shell }) => print_completion_script(shell)?,
         Some(Commands::Init { output, config }) => init(output, config)?,
         None => {
-            let (mut config, mut dir) = (cli.config, cli.dir);
-            let file = locate_task_file(cli.file, &mut [&mut config, &mut dir], cli.run.quiet)?;
+            let (mut config, mut dir, mut run) = (cli.config, cli.dir, cli.run);
+            let file = locate_task_file(
+                cli.file,
+                &mut [&mut config, &mut dir, &mut run.report],
+                run.quiet,
+            )?;
             // No task given: fall back to the configured default task, if any.
             let tasks = if cli.task.is_empty() {
                 default_task(config.clone(), &file)?.into_iter().collect()
@@ -510,7 +526,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     watch: cli.watch,
                     interval: cli.interval,
                     summary: cli.summary,
-                    run: cli.run,
+                    run,
                 })?,
                 _ => list_tasks(file, config, cli.lang, cli.all, false)?,
             }
@@ -665,6 +681,7 @@ fn run_task(req: RunRequest) -> Result<()> {
         return Ok(());
     }
 
+    let step_summary = step_summary_file(req.run.step_summary);
     let options = || RunOptions {
         args: req.args.clone(),
         lang_filter: req.lang.clone(),
@@ -677,6 +694,10 @@ fn run_task(req: RunRequest) -> Result<()> {
         quiet: req.run.quiet,
         timings: req.run.timings,
         no_deps: req.run.no_deps,
+        report: mq_task::report::ReportTargets {
+            json: req.run.report.clone(),
+            markdown_append: step_summary.clone(),
+        },
     };
 
     if req.run.status {
@@ -837,6 +858,24 @@ fn check_tasks(file: &Path, config: Option<PathBuf>, strict: bool, json: bool) -
     } else {
         Err(Error::CheckFailed)
     }
+}
+
+/// The file `--step-summary` appends to: `$GITHUB_STEP_SUMMARY`, which only
+/// GitHub Actions sets. Elsewhere the flag does nothing, with a warning, so
+/// one task file serves both CI and a laptop.
+fn step_summary_file(wanted: bool) -> Option<PathBuf> {
+    if !wanted {
+        return None;
+    }
+    let file = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|f| !f.is_empty());
+    if file.is_none() {
+        eprintln!(
+            "{}",
+            "--step-summary: $GITHUB_STEP_SUMMARY is not set (not in GitHub Actions), no summary written"
+                .yellow()
+        );
+    }
+    file.map(PathBuf::from)
 }
 
 /// `mq-task check`'s findings as GitHub Actions annotations, so they show up

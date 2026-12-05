@@ -24,6 +24,7 @@
   - [Interactive TUI](guide/tui.md)
   - [Dependency Graph](guide/graph.md)
   - [Checking a Task File](guide/check.md)
+  - [Run Reports](guide/report.md)
   - [Shell Completions](guide/completions.md)
 - [Cookbook](cookbook/index.md)
   - [A CI pipeline in one file](cookbook/ci-pipeline.md)

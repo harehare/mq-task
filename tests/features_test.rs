@@ -1548,10 +1548,11 @@ fn prompt_runs_the_task_only_when_confirmed() {
     assert!(!stdout(&no).contains("deploying"));
     assert!(stderr(&no).contains("not confirmed"), "{}", stderr(&no));
 
-    // EOF counts as "no".
-    let eof = mq_task(&dir, &["-f", "tasks.md", "deploy"]);
+    // EOF (CI, `< /dev/null`) cannot answer: it fails and points at --yes.
+    let eof = mq_task_stdin(&dir, &["-f", "tasks.md", "deploy"], "");
     assert!(!eof.status.success());
     assert!(!stdout(&eof).contains("deploying"));
+    assert!(stderr(&eof).contains("pass --yes"), "{}", stderr(&eof));
 }
 
 #[test]

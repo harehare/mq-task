@@ -368,6 +368,15 @@ fn main() -> ExitCode {
 
     let cli = Cli::parse();
 
+    let var = |name| std::env::var(name).ok();
+    if mq_task::util::force_color(
+        mq_task::util::github_actions(),
+        var("NO_COLOR").as_deref(),
+        var("CLICOLOR").as_deref(),
+    ) {
+        colored::control::set_override(true);
+    }
+
     match dispatch(cli) {
         // Ended by SIGTERM/SIGHUP even though nothing reported an error
         // (for instance a status check that finished anyway).
@@ -379,7 +388,7 @@ fn main() -> ExitCode {
             // `check` and `--status` have already printed what is wrong.
             if !matches!(err, Error::CheckFailed | Error::OutOfDate(_)) {
                 eprintln!("{} {}", "Error:".red().bold(), err);
-                if std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true") {
+                if mq_task::util::github_actions() {
                     println!(
                         "{}",
                         mq_task::util::github_error_at("mq-task", &err.to_string(), err.location())
@@ -819,11 +828,43 @@ fn check_tasks(file: &Path, config: Option<PathBuf>, strict: bool, json: bool) -
     } else {
         print!("{}", format_report(file, &report));
     }
+    // Not with --json, whose stdout must stay a single JSON document.
+    if !json && mq_task::util::github_actions() {
+        print!("{}", github_annotations(file, &report));
+    }
     if report.passes(strict) {
         Ok(())
     } else {
         Err(Error::CheckFailed)
     }
+}
+
+/// `mq-task check`'s findings as GitHub Actions annotations, so they show up
+/// on the task file in a pull request. Problems without a line of their own
+/// point at the file.
+fn github_annotations(file: &Path, report: &mq_task::check::Report) -> String {
+    use mq_task::check::Severity;
+    let whole_file = format!("{}:1", file.display());
+    let mut out = String::new();
+    for d in &report.diagnostics {
+        let level = match d.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        let message = match &d.task {
+            Some(task) => format!("task '{}': {}", task, d.message),
+            None => d.message.clone(),
+        };
+        let at = d.at.as_deref().unwrap_or(&whole_file);
+        out.push_str(&mq_task::util::github_annotation(
+            level,
+            "mq-task check",
+            &message,
+            Some(at),
+        ));
+        out.push('\n');
+    }
+    out
 }
 
 /// The text report of `mq-task check`.

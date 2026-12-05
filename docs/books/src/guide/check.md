@@ -45,10 +45,12 @@ Headings that contain nothing to run (such as a document title) are not tasks an
 | `-f, --file <FILE>` | the file to check (default: the nearest `tasks.md`, else `README.md`) |
 | `-c, --config <CONFIG>` | the configuration whose `[runtimes]` are used |
 | `--strict` | exit with `1` on warnings too |
-| `--json` | print `{ "file", "tasks", "diagnostics": [{ "severity", "task", "message" }] }` |
+| `--json` | print `{ "file", "tasks", "diagnostics": [{ "severity", "task", "message", "at" }] }`; `at` is the task's `file:line`, when known |
 
 ## In CI
 
 ```yaml
 - run: mq-task check --strict
 ```
+
+In GitHub Actions each error and warning is also printed as an annotation (`::error` / `::warning`) on the heading of the task it concerns, so it shows up on that line of the Markdown in the pull request. Problems that belong to no task point at the top of the file. `--json` prints no annotations, so its output stays valid JSON.

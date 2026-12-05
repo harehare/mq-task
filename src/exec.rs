@@ -928,7 +928,13 @@ impl Executor {
         eprint!("? {} [y/N] ", message);
         let _ = std::io::stderr().flush();
         let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer).map_err(Error::Io)?;
+        let read = std::io::stdin().read_line(&mut answer).map_err(Error::Io)?;
+        // End of input (CI, `< /dev/null`): nobody can answer, which is not
+        // the same as answering no.
+        if read == 0 {
+            eprintln!();
+            return Err(Error::ConfirmationRequired(section.title.clone()));
+        }
         if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
             confirmed.insert(section.title.clone());
             Ok(())

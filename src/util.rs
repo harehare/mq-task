@@ -148,9 +148,30 @@ pub fn github_error(title: &str, message: &str) -> String {
     github_error_at(title, message, None)
 }
 
+/// True when `value` counts as set: not empty, `0` or `false`.
+pub fn is_truthy(value: &str) -> bool {
+    !(value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false"))
+}
+
+/// True when running in GitHub Actions.
+pub fn github_actions() -> bool {
+    std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true")
+}
+
+/// Whether to color output that is not going to a terminal: GitHub Actions
+/// logs render ANSI colors, unless `NO_COLOR` or `CLICOLOR=0` says otherwise.
+pub fn force_color(github: bool, no_color: Option<&str>, clicolor: Option<&str>) -> bool {
+    github && no_color.is_none_or(str::is_empty) && clicolor != Some("0")
+}
+
 /// [`github_error`], pointing at `file:line` when `at` is given so the
 /// annotation shows up on that line of the task file.
 pub fn github_error_at(title: &str, message: &str, at: Option<&str>) -> String {
+    github_annotation("error", title, message, at)
+}
+
+/// A GitHub Actions annotation of `level` (`error`, `warning`, `notice`).
+pub fn github_annotation(level: &str, title: &str, message: &str, at: Option<&str>) -> String {
     let escape = |text: &str, property: bool| {
         let mut out = String::with_capacity(text.len());
         for c in text.chars() {
@@ -172,7 +193,8 @@ pub fn github_error_at(title: &str, message: &str, at: Option<&str>) -> String {
             format!("file={},line={},", escape(file, true), line)
         });
     format!(
-        "::error {}title={}::{}",
+        "::{} {}title={}::{}",
+        level,
         place,
         escape(title, true),
         escape(message, false)
@@ -387,6 +409,15 @@ mod tests {
             "::error title=t::m"
         );
         assert_eq!(github_error_at("t", "m", None), "::error title=t::m");
+        assert!(force_color(true, None, None));
+        assert!(force_color(true, Some(""), Some("1")));
+        assert!(!force_color(false, None, None));
+        assert!(!force_color(true, Some("1"), None));
+        assert!(!force_color(true, None, Some("0")));
+        assert_eq!(
+            github_annotation("warning", "t", "m", Some("tasks.md:3")),
+            "::warning file=tasks.md,line=3,title=t::m"
+        );
     }
 
     #[test]

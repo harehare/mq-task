@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use mq_lang::{DefaultEngine, RuntimeValue};
 
 use crate::error::{Error, Result};
+use crate::util::is_truthy;
 
 /// Values a condition is evaluated against.
 pub struct CondContext<'a> {
@@ -33,10 +34,6 @@ pub struct CondContext<'a> {
 
 fn lookup(env: &HashMap<String, String>, name: &str) -> Option<String> {
     env.get(name).cloned().or_else(|| std::env::var(name).ok())
-}
-
-fn is_truthy(value: &str) -> bool {
-    !(value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false"))
 }
 
 /// Evaluate `expr`, returning an error for malformed expressions.

@@ -1503,9 +1503,9 @@ dependencies = [
 
 [[package]]
 name = "mq-lang"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38791a42e94269a0b506f3c7acb1364321b864d39ee5510ab61dd1774bbec7b7"
+checksum = "34f264baecbf66e41f537f77dfedc5befe07fa3dcde62fbb46fcda05e861c398"
 dependencies = [
  "ammonia",
  "base64 0.23.1",
@@ -1554,9 +1554,9 @@ dependencies = [
 
 [[package]]
 name = "mq-macros"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39ec1286f130ab51d61ea3d4c9d3e70648081097cc24d1ebc0ccc16302f51f94"
+checksum = "3be0c77859dac8b1f033b195d646662954b62d54ac58ee6ef91616a00e8281a2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1565,9 +1565,9 @@ dependencies = [
 
 [[package]]
 name = "mq-markdown"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e9cdfbf498e770c2abc30af3ed0b25aa8dc81b623dc14d65aceb2d2205592c7"
+checksum = "fadff96c8023d64c85e6017661062499185b96788f81d1b7b5a57989545df7d0"
 dependencies = [
  "ego-tree",
  "itertools 0.15.0",
@@ -1586,9 +1586,9 @@ dependencies = [
 
 [[package]]
 name = "mq-syntax"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d48f0c09b962d6be96151145ef5db227695d3cea53f132681a757db07b28172e"
+checksum = "e38c76cf373c48ba6dd67ce8c03f2bc216a9b1ef3af470469138bbb58bc40daf"
 dependencies = [
  "hashbrown 0.17.1",
  "itertools 0.15.0",
@@ -1602,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "mq-task"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "clap",
  "clap_complete",

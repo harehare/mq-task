@@ -20,6 +20,8 @@ It parses Markdown with [mq-markdown](https://github.com/harehare/mq) and uses [
 
 > [!WARNING]
 > `mq-task` is currently under active development.
+>
+> Task files run arbitrary code: do not run mq-task on files from untrusted sources — see [Task files from untrusted sources](https://task.mqlang.org/book/guide/index.html#task-files-from-untrusted-sources).
 
 ## Features
 

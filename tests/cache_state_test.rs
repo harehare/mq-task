@@ -5,8 +5,9 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
-use mq_task::cache::{is_fresh, record};
+use mq_task::cache::{Fingerprint, fingerprint, is_fresh, record};
 use mq_task::section::Section;
 
 fn section(title: &str, outputs: &[&str]) -> Section {
@@ -73,4 +74,80 @@ fn cache_round_trip() {
         .filter(|n| n.ends_with(".tmp"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    metadata_shortcut(work.path());
+}
+
+fn set_age(path: &Path, seconds: u64) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(seconds))
+        .unwrap();
+}
+
+fn entry(name: &str) -> String {
+    let cache = fs::read_to_string(".mq-task/cache.json").unwrap();
+    let map: serde_json::Value = serde_json::from_str(&cache).unwrap();
+    map[format!("s::{name}")].as_str().unwrap().to_string()
+}
+
+/// Called from `cache_round_trip`, which owns the CWD.
+fn metadata_shortcut(dir: &Path) {
+    let input = dir.join("in.txt");
+    fs::write(&input, "one").unwrap();
+    let task = Section {
+        sources: vec!["in.txt".into()],
+        ..section("meta", &[])
+    };
+    let of = || Fingerprint::of("s", "meta", &task, &[], &[], Some(dir));
+    let fresh = || of().is_fresh("s", "meta", &task, Some(dir));
+    let content = || fingerprint(&task, &[], &[], Some(dir));
+
+    // A file that was just written is not trusted by its metadata.
+    of().record("s", "meta");
+    assert_eq!(entry("meta"), content());
+    assert!(fresh());
+
+    // Once it has settled, an up-to-date check remembers the metadata...
+    set_age(&input, 60);
+    of().refresh("s", "meta");
+    let stored = entry("meta");
+    let (hash, metadata) = stored.split_once(' ').unwrap();
+    assert_eq!(hash, content());
+
+    // ...and while that matches, the file is not read: a planted hash is
+    // taken at its word.
+    record("s", "meta", &format!("planted {metadata}"));
+    assert!(fresh());
+    record("s", "meta", &stored);
+
+    // A touched file is read again, found unchanged and re-remembered.
+    set_age(&input, 30);
+    assert!(fresh());
+    of().refresh("s", "meta");
+    assert_ne!(entry("meta"), stored);
+    assert!(entry("meta").starts_with(hash));
+
+    // Same size and mtime age, different contents.
+    fs::write(&input, "two").unwrap();
+    set_age(&input, 30);
+    assert!(!fresh());
+
+    // Restoring the old mtime, as `cp -p` does, is still noticed.
+    #[cfg(unix)]
+    {
+        of().record("s", "meta");
+        let mtime = fs::metadata(&input).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&input, "six").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&input)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(!fresh());
+    }
 }

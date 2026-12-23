@@ -17,6 +17,8 @@ cargo build --release
 
 Fingerprints live in `.mq-task/cache.json` in the invocation directory. Consider git-ignoring `.mq-task/`. `--no-cache` ignores them.
 
+A source is read again only when its size or modification time (on Unix, also its inode or change time) differs from the last successful run, or when it was modified within the last two seconds. A file that was merely touched is hashed, found unchanged, and the task is still skipped.
+
 ## Excluding files
 
 A pattern starting with `!` removes the files it matches from `sources`, wherever it stands in the list:

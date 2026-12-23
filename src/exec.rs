@@ -20,7 +20,7 @@ pub(crate) use process::{ProcTree, wait_for};
 use process::{kill_task, pump, sleep_unless_cancelled};
 use script::write_temp_file;
 
-use crate::cache;
+use crate::cache::Fingerprint;
 use crate::condition::{self, CondContext};
 use crate::config::{Config, ExecutionMode};
 use crate::error::{Error, Result};
@@ -35,7 +35,7 @@ enum Freshness {
     /// Nothing changed since it last succeeded; the reason is shown.
     UpToDate(&'static str),
     /// It runs; the fingerprint to record once it succeeds, if it has `sources`.
-    Stale(Option<String>),
+    Stale(Option<Fingerprint>),
 }
 
 /// Reject a malformed `sources` or `outputs` glob, which would otherwise be
@@ -720,7 +720,7 @@ impl Executor {
 
         let started = Instant::now();
         let output = self
-            .run_body(p, &task_env, items.as_deref(), fingerprint.as_deref(), io)
+            .run_body(p, &task_env, items.as_deref(), fingerprint.as_ref(), io)
             .map_err(fail)?;
         observer.status(
             name,
@@ -759,10 +759,14 @@ impl Executor {
             return Ok(Freshness::UpToDate("up to date (status)"));
         }
         let fingerprint = (checking && !section.sources.is_empty())
-            .then(|| cache::fingerprint(section, full_env, p.args, dir));
+            .then(|| Fingerprint::of(&self.cache_scope, p.label, section, full_env, p.args, dir));
         if let Some(fp) = &fingerprint
-            && cache::is_fresh_named(&self.cache_scope, p.label, section, fp, dir)
+            && fp.is_fresh(&self.cache_scope, p.label, section, dir)
         {
+            // `--status` only reports; it leaves the cache alone.
+            if !self.check_only {
+                fp.refresh(&self.cache_scope, p.label);
+            }
             return Ok(Freshness::UpToDate("up to date"));
         }
 
@@ -787,7 +791,7 @@ impl Executor {
         p: &NodeParams,
         task_env: &[(String, String)],
         items: Option<&[String]>,
-        fingerprint: Option<&str>,
+        fingerprint: Option<&Fingerprint>,
         io: &TaskIo,
     ) -> Result<String> {
         let section = p.section;
@@ -831,7 +835,7 @@ impl Executor {
         if let Some(fp) = fingerprint
             && !ignored
         {
-            cache::record(&self.cache_scope, name, fp);
+            fp.record(&self.cache_scope, name);
         }
         Ok(output)
     }

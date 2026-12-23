@@ -79,7 +79,12 @@ jobs:
         persist-credentials: false
     - uses: taiki-e/install-action@v2.87.28
       with:
-        tool: cargo-audit
+        tool: cargo-audit,cargo-deny
     # Known vulnerabilities fail the job; unmaintained/unsound warnings do not.
     - name: Audit
       run: cargo audit
+    # Advisories, licenses, duplicate crates and registries (see deny.toml).
+    # Also runs when the audit fails, so both reports are visible.
+    - name: Deny
+      if: ${{ !cancelled() }}
+      run: cargo deny --locked check

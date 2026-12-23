@@ -202,6 +202,24 @@ fn fingerprint_tracks_source_contents() {
     assert_eq!(fp(&s, &[], &[], Some(dir.path())), edited);
 }
 
+/// Streaming must not change fingerprints already stored on disk.
+#[test]
+fn fingerprint_of_a_large_source_matches_hashing_it_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+    let file = dir.path().join("big.bin");
+    fs::write(&file, &bytes).unwrap();
+
+    let mut whole = mq_task::util::Fnv::default();
+    whole.field(file.to_string_lossy().as_bytes());
+    whole.field(&bytes);
+    let s = Section {
+        sources: strings(&["big.bin"]),
+        ..Default::default()
+    };
+    assert_eq!(fp(&s, &[], &[], Some(dir.path())), whole.finish());
+}
+
 #[test]
 fn fingerprint_ignores_files_outside_sources() {
     let dir = tempfile::tempdir().unwrap();

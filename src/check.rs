@@ -13,7 +13,7 @@ use crate::condition::{self, CondContext};
 use crate::config::Config;
 use crate::error::Error;
 use crate::runner::Runner;
-use crate::schedule::{build_plan, resolve_call};
+use crate::schedule::{TaskIndex, plan_errors};
 use crate::section::{LoopSpec, Section};
 use crate::util::closest;
 
@@ -144,13 +144,14 @@ pub fn check_sections(
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     check_names(sections, reserved, &mut out);
-    check_references(sections, failed, &mut out);
-    check_cycles(sections, &mut out);
+    let index = TaskIndex::new(sections);
+    check_references(sections, &index, failed, &mut out);
+    check_cycles(sections, &index, &mut out);
     check_plans(sections, &mut out);
     check_runtimes(sections, config, &mut out);
     check_patterns(sections, &mut out);
     check_conditions(sections, &mut out);
-    check_script_references(sections, &mut out);
+    check_script_references(sections, &index, &mut out);
     check_sources_exist(sections, &mut out);
     out
 }
@@ -215,7 +216,12 @@ fn check_names(sections: &[Section], reserved: &[String], out: &mut Vec<Diagnost
 }
 
 /// `depends`, `defer` and `for.from` that name no task.
-fn check_references(sections: &[Section], failed: &[String], out: &mut Vec<Diagnostic>) {
+fn check_references(
+    sections: &[Section],
+    tasks: &TaskIndex,
+    failed: &[String],
+    out: &mut Vec<Diagnostic>,
+) {
     let names = || {
         sections
             .iter()
@@ -225,7 +231,7 @@ fn check_references(sections: &[Section], failed: &[String], out: &mut Vec<Diagn
             .chain(failed.iter().map(String::as_str))
     };
     let unknown = |spec: &str| {
-        if resolve_call(sections, spec).is_some() {
+        if tasks.resolve(spec).is_some() {
             return None;
         }
         let first = spec.split_whitespace().next().unwrap_or(spec);
@@ -269,7 +275,7 @@ fn check_references(sections: &[Section], failed: &[String], out: &mut Vec<Diagn
 }
 
 /// Dependency cycles, each reported once as `a -> b -> a`.
-fn check_cycles(sections: &[Section], out: &mut Vec<Diagnostic>) {
+fn check_cycles(sections: &[Section], tasks: &TaskIndex, out: &mut Vec<Diagnostic>) {
     let index: HashMap<&str, usize> = sections
         .iter()
         .enumerate()
@@ -281,7 +287,7 @@ fn check_cycles(sections: &[Section], out: &mut Vec<Diagnostic>) {
         .map(|s| {
             s.depends
                 .iter()
-                .filter_map(|spec| resolve_call(sections, spec))
+                .filter_map(|spec| tasks.resolve(spec))
                 .filter_map(|(target, _)| index.get(target.title.as_str()).copied())
                 .collect()
         })
@@ -335,19 +341,14 @@ fn check_cycles(sections: &[Section], out: &mut Vec<Diagnostic>) {
 /// Whatever else planning each task reveals (`for.from` sources, deferred
 /// tasks with dependencies). Missing tasks and cycles are reported above.
 fn check_plans(sections: &[Section], out: &mut Vec<Diagnostic>) {
+    let targets = sections
+        .iter()
+        .filter(|s| runnable(s))
+        .map(|s| s.title.as_str());
     let mut seen = HashSet::new();
-    for section in sections.iter().filter(|s| runnable(s)) {
-        if let Err(e) = build_plan(sections, &section.title, false)
-            && !matches!(
-                e,
-                Error::SectionNotFound(_) | Error::CircularDependency(_) | Error::NoCommands(_)
-            )
-            && seen.insert(e.to_string())
-        {
-            out.push(Diagnostic::error(
-                Some(section.title.as_str()),
-                plain_message(&e),
-            ));
+    for (task, message) in plan_errors(sections, targets) {
+        if seen.insert(message.clone()) {
+            out.push(Diagnostic::error(Some(task), message));
         }
     }
 }
@@ -358,7 +359,8 @@ fn check_runtimes(sections: &[Section], config: &Config, out: &mut Vec<Diagnosti
     for section in sections {
         for block in section.codes.iter().filter(|b| !b.lang.is_empty()) {
             let tasks = users.entry(block.lang.as_str()).or_default();
-            if !tasks.contains(&section.title.as_str()) {
+            // A task's blocks are seen together, so only the last can repeat.
+            if tasks.last() != Some(&section.title.as_str()) {
                 tasks.push(section.title.as_str());
             }
         }
@@ -452,7 +454,7 @@ fn names_after<'a>(code: &'a str, prefix: &str) -> Vec<&'a str> {
 /// Scripts that read `MX_PARAM_*` for a parameter the task does not declare,
 /// or `MX_OUTPUT_*` for a task that is not a dependency capturing its output.
 /// Both are silently empty at run time, so a typo goes unnoticed.
-fn check_script_references(sections: &[Section], out: &mut Vec<Diagnostic>) {
+fn check_script_references(sections: &[Section], tasks: &TaskIndex, out: &mut Vec<Diagnostic>) {
     for section in sections.iter().filter(|s| runnable(s)) {
         let code: String = section
             .codes
@@ -502,7 +504,7 @@ fn check_script_references(sections: &[Section], out: &mut Vec<Diagnostic>) {
         let mut stack: Vec<&Section> = vec![section];
         while let Some(current) = stack.pop() {
             for spec in &current.depends {
-                if let Some((target, _)) = resolve_call(sections, spec)
+                if let Some((target, _)) = tasks.resolve(spec)
                     && seen.insert(target.title.as_str())
                 {
                     if target.capture {

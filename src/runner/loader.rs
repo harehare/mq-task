@@ -123,12 +123,10 @@ impl Runner {
         self.default_task = main.default_task;
         // Loading imports overwrote the document defaults; the main file's
         // own defaults apply at run time, so restore them.
-        let markdown = self.load_markdown(path.as_ref())?;
-        let globals = self.parse_global_meta(&Document::parse(&markdown)?)?;
-        self.exec.global_env = globals.env;
-        self.exec.global_dir = globals.dir;
-        self.exec.global_dotenv = globals.dotenv;
-        self.exec.global_vars = globals.vars;
+        self.exec.global_env = main.env;
+        self.exec.global_dir = main.dir;
+        self.exec.global_dotenv = main.dotenv;
+        self.exec.global_vars = main.vars;
         // Spelling the path differently (`tasks.md`, `./tasks.md`) must not
         // give the same file a second set of fingerprints.
         let scope = path

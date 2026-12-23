@@ -56,13 +56,45 @@ pub fn split_words(spec: &str) -> Vec<String> {
 /// The whole string is tried as a title first, so titles with spaces keep
 /// working; otherwise the longest leading run of words naming a task wins.
 pub fn resolve_call<'a>(sections: &'a [Section], spec: &str) -> Option<(&'a Section, Vec<String>)> {
-    if let Some(section) = find_section(sections, spec.trim()) {
+    resolve_with(spec, |name| find_section(sections, name))
+}
+
+fn resolve_with<'a>(
+    spec: &str,
+    find: impl Fn(&str) -> Option<&'a Section>,
+) -> Option<(&'a Section, Vec<String>)> {
+    if let Some(section) = find(spec.trim()) {
         return Some((section, Vec::new()));
     }
     let words = split_words(spec);
-    (1..=words.len()).rev().find_map(|n| {
-        find_section(sections, &words[..n].join(" ")).map(|s| (s, words[n..].to_vec()))
-    })
+    (1..=words.len())
+        .rev()
+        .find_map(|n| find(&words[..n].join(" ")).map(|s| (s, words[n..].to_vec())))
+}
+
+/// [`find_section`] and [`resolve_call`] in constant time, for callers that
+/// look up every dependency of every task.
+pub(crate) struct TaskIndex<'a>(HashMap<&'a str, &'a Section>);
+
+impl<'a> TaskIndex<'a> {
+    pub fn new(sections: &'a [Section]) -> Self {
+        let mut names = HashMap::with_capacity(sections.len());
+        for section in sections {
+            for name in std::iter::once(&section.title).chain(&section.aliases) {
+                // The first section with a name wins, as in `find_section`.
+                names.entry(name.as_str()).or_insert(section);
+            }
+        }
+        Self(names)
+    }
+
+    pub fn find(&self, name: &str) -> Option<&'a Section> {
+        self.0.get(name).copied()
+    }
+
+    pub fn resolve(&self, spec: &str) -> Option<(&'a Section, Vec<String>)> {
+        resolve_with(spec, |name| self.find(name))
+    }
 }
 
 /// Directories needed to expand `for` globs at plan time. Same precedence
@@ -313,6 +345,226 @@ fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Result<
     })
 }
 
+/// Plans tasks into `nodes`. Planning several tasks with one builder visits
+/// what they share only once.
+struct Builder<'a, 'c> {
+    tasks: TaskIndex<'a>,
+    force_parallel: bool,
+    ctx: &'c PlanContext<'a>,
+    nodes: Vec<PlanNode<'a>>,
+    index: HashMap<String, Vec<usize>>,
+    /// Calls that could not be planned, with the message if it is one that
+    /// `check` reports.
+    failed: HashMap<String, Option<String>>,
+    in_progress: HashSet<&'a str>,
+}
+
+impl<'a, 'c> Builder<'a, 'c> {
+    fn new(sections: &'a [Section], force_parallel: bool, ctx: &'c PlanContext<'a>) -> Self {
+        Self {
+            tasks: TaskIndex::new(sections),
+            force_parallel,
+            ctx,
+            nodes: Vec::new(),
+            index: HashMap::new(),
+            failed: HashMap::new(),
+            in_progress: HashSet::new(),
+        }
+    }
+
+    /// Plan the call `spec` and return its nodes (one per loop item).
+    fn visit(&mut self, spec: &str) -> Result<Vec<usize>> {
+        let (section, args) = self
+            .tasks
+            .resolve(spec)
+            .ok_or_else(|| Error::SectionNotFound(spec.to_string()))?;
+        self.visit_section(section, args, spec)
+    }
+
+    /// Check that `for.from` names a capturing dependency; returns its title.
+    fn check_loop_source(&self, section: &Section, source: &str, deps: &[usize]) -> Result<String> {
+        let task = self.tasks.find(source).ok_or_else(|| {
+            Error::Invalid(format!(
+                "task '{}': `for.from` names unknown task '{}'",
+                section.title, source
+            ))
+        })?;
+        if !task.capture {
+            return Err(Error::Invalid(format!(
+                "task '{}': `for.from` task '{}' must set `capture = true`",
+                section.title, task.title
+            )));
+        }
+        let mut seen = HashSet::new();
+        let mut stack: Vec<usize> = deps.to_vec();
+        while let Some(i) = stack.pop() {
+            if !seen.insert(i) {
+                continue;
+            }
+            if self.nodes[i].section.title == task.title {
+                return Ok(task.title.clone());
+            }
+            stack.extend(self.nodes[i].deps.iter().copied());
+        }
+        Err(Error::Invalid(format!(
+            "task '{}': `for.from` task '{}' must be one of its dependencies",
+            section.title, task.title
+        )))
+    }
+
+    fn visit_section(
+        &mut self,
+        section: &'a Section,
+        args: Vec<String>,
+        spec: &str,
+    ) -> Result<Vec<usize>> {
+        let title: &'a str = &section.title;
+
+        if self.in_progress.contains(title) {
+            return Err(Error::CircularDependency(spec.to_string()));
+        }
+        let base_label = if args.is_empty() {
+            title.to_string()
+        } else {
+            format!("{}[{}]", title, args.join(" "))
+        };
+        // A `once` task is shared by every call, whatever its arguments.
+        let key = if section.once {
+            title.to_string()
+        } else {
+            base_label.clone()
+        };
+        if let Some(ids) = self.index.get(&key) {
+            return Ok(ids.clone());
+        }
+        if let Some(failure) = self.failed.get(&key) {
+            return Err(match failure {
+                Some(message) => Error::Invalid(message.clone()),
+                None => Error::CircularDependency(spec.to_string()),
+            });
+        }
+
+        self.in_progress.insert(title);
+        let result = self.add_nodes(section, args, base_label);
+        self.in_progress.remove(title);
+        match &result {
+            Ok(ids) => {
+                self.index.insert(key, ids.clone());
+            }
+            Err(e) => {
+                let message = match e {
+                    Error::SectionNotFound(_)
+                    | Error::CircularDependency(_)
+                    | Error::NoCommands(_) => None,
+                    Error::Invalid(m) | Error::Config(m) => Some(m.clone()),
+                    other => Some(other.to_string()),
+                };
+                self.failed.insert(key, message);
+            }
+        }
+        result
+    }
+
+    /// Plan the dependencies of a task not planned yet, then the task.
+    fn add_nodes(
+        &mut self,
+        section: &'a Section,
+        args: Vec<String>,
+        base_label: String,
+    ) -> Result<Vec<usize>> {
+        let parallel = self.force_parallel || section.parallel;
+
+        let mut deps = Vec::new();
+        let mut after = BTreeSet::new();
+        let mut prev: Vec<usize> = Vec::new();
+        for dep in &section.depends {
+            let start = self.nodes.len();
+            let ids = self.visit(dep)?;
+            if !parallel && !prev.is_empty() {
+                for node in &mut self.nodes[start..] {
+                    node.after.extend(prev.iter().copied());
+                }
+            }
+            deps.extend(ids.iter().copied());
+            after.extend(ids.iter().copied());
+            prev = ids;
+        }
+
+        let mut defers = Vec::new();
+        for spec in &section.defer {
+            let (target, args) = self
+                .tasks
+                .resolve(spec)
+                .ok_or_else(|| Error::SectionNotFound(spec.clone()))?;
+            if !target.depends.is_empty() {
+                return Err(Error::Invalid(format!(
+                    "task '{}': deferred task '{}' must not have dependencies",
+                    section.title, target.title
+                )));
+            }
+            defers.push(Deferred {
+                section: target,
+                args,
+            });
+        }
+
+        // One node per loop item; a plain task is a single node.
+        let mut loop_source = None;
+        let mut skip = None;
+        let plain = || vec![(None, Vec::new())];
+        let variants: Vec<Variant> = match &section.for_each {
+            Some(LoopSpec::From(source)) => {
+                loop_source = Some(self.check_loop_source(section, source, &deps)?);
+                plain()
+            }
+            Some(spec) => {
+                let mut seen = HashSet::new();
+                let items: Vec<_> = expand_loop(section, spec, self.ctx)?
+                    .into_iter()
+                    .filter(|it| seen.insert(it.label.clone()))
+                    .map(|it| (Some(it.label), it.vars))
+                    .collect();
+                if items.is_empty() {
+                    skip = Some("for: no items".to_string());
+                    plain()
+                } else {
+                    items
+                }
+            }
+            None => plain(),
+        };
+
+        let mut ids: Vec<usize> = Vec::new();
+        for (suffix, vars) in variants {
+            let mut node_after = after.clone();
+            if !parallel && let Some(&last) = ids.last() {
+                node_after.insert(last);
+            }
+            ids.push(self.nodes.len());
+            self.nodes.push(PlanNode {
+                section,
+                label: match &suffix {
+                    Some(item) => format!("{}[{}]", base_label, item),
+                    None => base_label.clone(),
+                },
+                args: args.clone(),
+                vars,
+                requested: false,
+                skip: skip.clone(),
+                loop_source: loop_source.clone(),
+                defers: if skip.is_some() {
+                    Vec::new()
+                } else {
+                    defers.clone()
+                },
+                deps: deps.clone(),
+                after: node_after,
+            });
+        }
+        Ok(ids)
+    }
+}
+
 /// Build the plan for `target`.
 ///
 /// A task without `parallel` runs its dependencies one after another in
@@ -335,189 +587,11 @@ pub fn build_plan_in<'a>(
     force_parallel: bool,
     ctx: &PlanContext<'a>,
 ) -> Result<Plan<'a>> {
-    struct Builder<'a, 'c> {
-        sections: &'a [Section],
-        force_parallel: bool,
-        ctx: &'c PlanContext<'a>,
-        nodes: Vec<PlanNode<'a>>,
-        index: HashMap<String, Vec<usize>>,
-        in_progress: HashSet<&'a str>,
-    }
-
-    impl<'a> Builder<'a, '_> {
-        /// Plan the call `spec` and return its nodes (one per loop item).
-        fn visit(&mut self, spec: &str) -> Result<Vec<usize>> {
-            let (section, args) = resolve_call(self.sections, spec)
-                .ok_or_else(|| Error::SectionNotFound(spec.to_string()))?;
-            self.visit_section(section, args, spec)
-        }
-
-        /// Check that `for.from` names a capturing dependency; returns its title.
-        fn check_loop_source(
-            &self,
-            section: &Section,
-            source: &str,
-            deps: &[usize],
-        ) -> Result<String> {
-            let task = find_section(self.sections, source).ok_or_else(|| {
-                Error::Invalid(format!(
-                    "task '{}': `for.from` names unknown task '{}'",
-                    section.title, source
-                ))
-            })?;
-            if !task.capture {
-                return Err(Error::Invalid(format!(
-                    "task '{}': `for.from` task '{}' must set `capture = true`",
-                    section.title, task.title
-                )));
-            }
-            let mut seen = HashSet::new();
-            let mut stack: Vec<usize> = deps.to_vec();
-            while let Some(i) = stack.pop() {
-                if !seen.insert(i) {
-                    continue;
-                }
-                if self.nodes[i].section.title == task.title {
-                    return Ok(task.title.clone());
-                }
-                stack.extend(self.nodes[i].deps.iter().copied());
-            }
-            Err(Error::Invalid(format!(
-                "task '{}': `for.from` task '{}' must be one of its dependencies",
-                section.title, task.title
-            )))
-        }
-
-        fn visit_section(
-            &mut self,
-            section: &'a Section,
-            args: Vec<String>,
-            spec: &str,
-        ) -> Result<Vec<usize>> {
-            let title: &'a str = &section.title;
-
-            if self.in_progress.contains(title) {
-                return Err(Error::CircularDependency(spec.to_string()));
-            }
-            let base_label = if args.is_empty() {
-                title.to_string()
-            } else {
-                format!("{}[{}]", title, args.join(" "))
-            };
-            // A `once` task is shared by every call, whatever its arguments.
-            let key = if section.once {
-                title.to_string()
-            } else {
-                base_label.clone()
-            };
-            if let Some(ids) = self.index.get(&key) {
-                return Ok(ids.clone());
-            }
-
-            self.in_progress.insert(title);
-            let parallel = self.force_parallel || section.parallel;
-
-            let mut deps = Vec::new();
-            let mut after = BTreeSet::new();
-            let mut prev: Vec<usize> = Vec::new();
-            for dep in &section.depends {
-                let start = self.nodes.len();
-                let ids = self.visit(dep)?;
-                if !parallel && !prev.is_empty() {
-                    for node in &mut self.nodes[start..] {
-                        node.after.extend(prev.iter().copied());
-                    }
-                }
-                deps.extend(ids.iter().copied());
-                after.extend(ids.iter().copied());
-                prev = ids;
-            }
-
-            let mut defers = Vec::new();
-            for spec in &section.defer {
-                let (target, args) = resolve_call(self.sections, spec)
-                    .ok_or_else(|| Error::SectionNotFound(spec.clone()))?;
-                if !target.depends.is_empty() {
-                    return Err(Error::Invalid(format!(
-                        "task '{}': deferred task '{}' must not have dependencies",
-                        section.title, target.title
-                    )));
-                }
-                defers.push(Deferred {
-                    section: target,
-                    args,
-                });
-            }
-            self.in_progress.remove(title);
-
-            // One node per loop item; a plain task is a single node.
-            let mut loop_source = None;
-            let mut skip = None;
-            let plain = || vec![(None, Vec::new())];
-            let variants: Vec<Variant> = match &section.for_each {
-                Some(LoopSpec::From(source)) => {
-                    loop_source = Some(self.check_loop_source(section, source, &deps)?);
-                    plain()
-                }
-                Some(spec) => {
-                    let mut seen = HashSet::new();
-                    let items: Vec<_> = expand_loop(section, spec, self.ctx)?
-                        .into_iter()
-                        .filter(|it| seen.insert(it.label.clone()))
-                        .map(|it| (Some(it.label), it.vars))
-                        .collect();
-                    if items.is_empty() {
-                        skip = Some("for: no items".to_string());
-                        plain()
-                    } else {
-                        items
-                    }
-                }
-                None => plain(),
-            };
-
-            let mut ids: Vec<usize> = Vec::new();
-            for (suffix, vars) in variants {
-                let mut node_after = after.clone();
-                if !parallel && let Some(&last) = ids.last() {
-                    node_after.insert(last);
-                }
-                ids.push(self.nodes.len());
-                self.nodes.push(PlanNode {
-                    section,
-                    label: match &suffix {
-                        Some(item) => format!("{}[{}]", base_label, item),
-                        None => base_label.clone(),
-                    },
-                    args: args.clone(),
-                    vars,
-                    requested: false,
-                    skip: skip.clone(),
-                    loop_source: loop_source.clone(),
-                    defers: if skip.is_some() {
-                        Vec::new()
-                    } else {
-                        defers.clone()
-                    },
-                    deps: deps.clone(),
-                    after: node_after,
-                });
-            }
-            self.index.insert(key, ids.clone());
-            Ok(ids)
-        }
-    }
-
-    let mut builder = Builder {
-        sections,
-        force_parallel,
-        ctx,
-        nodes: Vec::new(),
-        index: HashMap::new(),
-        in_progress: HashSet::new(),
-    };
-    let root =
-        find_section(sections, target).ok_or_else(|| Error::SectionNotFound(target.to_string()))?;
+    let mut builder = Builder::new(sections, force_parallel, ctx);
+    let root = builder
+        .tasks
+        .find(target)
+        .ok_or_else(|| Error::SectionNotFound(target.to_string()))?;
     if root.codes.is_empty() && root.depends.is_empty() {
         return Err(Error::NoCommands(target.to_string()));
     }
@@ -528,6 +602,38 @@ pub fn build_plan_in<'a>(
     Ok(Plan {
         nodes: builder.nodes,
     })
+}
+
+/// What planning each of `targets` would fail with, as (target, message), in
+/// one pass over the tasks. Unknown tasks, cycles and tasks with nothing to
+/// run are left out: `check` reports those itself.
+pub(crate) fn plan_errors<'a>(
+    sections: &'a [Section],
+    targets: impl Iterator<Item = &'a str>,
+) -> Vec<(&'a str, String)> {
+    let ctx = PlanContext::default();
+    let mut builder = Builder::new(sections, false, &ctx);
+    let mut errors = Vec::new();
+    for target in targets {
+        // As in `build_plan`, the name can resolve to an earlier section (an
+        // alias, a duplicate title) with nothing to run.
+        if builder
+            .tasks
+            .find(target)
+            .is_none_or(|s| s.codes.is_empty() && s.depends.is_empty())
+        {
+            continue;
+        }
+        match builder.visit(target) {
+            Ok(_)
+            | Err(Error::SectionNotFound(_))
+            | Err(Error::CircularDependency(_))
+            | Err(Error::NoCommands(_)) => {}
+            Err(Error::Invalid(m) | Error::Config(m)) => errors.push((target, m)),
+            Err(other) => errors.push((target, other.to_string())),
+        }
+    }
+    errors
 }
 
 /// How a plan is executed.

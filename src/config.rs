@@ -2,9 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::convert::TryFrom;
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
 use crate::error::{Error, Result};
 
@@ -21,10 +21,10 @@ pub enum ExecutionMode {
     Arg,
 }
 
-impl TryFrom<&str> for ExecutionMode {
-    type Error = Error;
+impl FromStr for ExecutionMode {
+    type Err = Error;
 
-    fn try_from(s: &str) -> Result<Self> {
+    fn from_str(s: &str) -> Result<Self> {
         match s.to_lowercase().as_str() {
             "stdin" => Ok(ExecutionMode::Stdin),
             "file" => Ok(ExecutionMode::File),
@@ -34,6 +34,14 @@ impl TryFrom<&str> for ExecutionMode {
                 s
             ))),
         }
+    }
+}
+
+impl TryFrom<&str> for ExecutionMode {
+    type Error = Error;
+
+    fn try_from(s: &str) -> Result<Self> {
+        s.parse()
     }
 }
 

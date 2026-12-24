@@ -21,19 +21,6 @@ fn watch_interval(raw: &str) -> Result<Duration> {
     Ok(mq_task::util::parse_duration(raw)?.max(MIN_WATCH_INTERVAL))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn watch_interval_has_a_floor() {
-        assert_eq!(watch_interval("0").unwrap(), MIN_WATCH_INTERVAL);
-        assert_eq!(watch_interval("1ms").unwrap(), MIN_WATCH_INTERVAL);
-        assert_eq!(watch_interval("2s").unwrap(), Duration::from_secs(2));
-        assert!(watch_interval("soon").is_err());
-    }
-}
-
 /// Flags controlling how a task's dependency graph is executed.
 #[derive(Args, Clone, Default)]
 struct ExecFlags {
@@ -551,7 +538,9 @@ fn build_runner(
     let mut config = load_config(config_path.clone(), task_file)?;
     let mut pinned = explicit_languages(config_path.as_deref(), task_file);
 
-    let exec_mode = execution_mode.map(ExecutionMode::try_from).transpose()?;
+    let exec_mode = execution_mode
+        .map(str::parse::<ExecutionMode>)
+        .transpose()?;
     if !runtime_overrides.is_empty() {
         config.apply_runtime_overrides(runtime_overrides, exec_mode)?;
     }
@@ -1192,4 +1181,17 @@ fn locate_task_file(
         }
     }
     Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_interval_has_a_floor() {
+        assert_eq!(watch_interval("0").unwrap(), MIN_WATCH_INTERVAL);
+        assert_eq!(watch_interval("1ms").unwrap(), MIN_WATCH_INTERVAL);
+        assert_eq!(watch_interval("2s").unwrap(), Duration::from_secs(2));
+        assert!(watch_interval("soon").is_err());
+    }
 }

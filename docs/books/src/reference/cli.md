@@ -11,12 +11,32 @@ Several tasks can be named: `mq-task lint test` runs them in that order as one r
 | Command | Description |
 |---|---|
 | `run` | Run a task |
-| `list` | List tasks (`-a/--all` includes private; `--json` prints `name`, `description`, `aliases`, `depends`, `params`, `private` and `languages` as JSON) |
+| `list` | List tasks (`-a/--all` includes private; `--json` prints the tasks as JSON; see [`list --json`](#list---json)) |
 | `tui` | Select and run a task interactively |
 | `check` | Look for mistakes without running anything (`--strict`, `--json`; see [Checking a Task File](../guide/check.md)) |
 | `graph [TASK]` | Print the dependency graph (`--format text\|mermaid`) |
 | `completions <SHELL>` | Generate shell completions |
 | `init` | Write a starter `tasks.md` (`-o` for another path); `init --config` writes a sample `mq-task.toml` |
+
+## `list --json`
+
+An array with one object per task:
+
+| Key | Value |
+|---|---|
+| `name` | Task name (imported tasks are `<file stem>:<task>`) |
+| `description` | Description, or `null` |
+| `aliases`, `depends` | Arrays of names |
+| `params` | Array of `{ name, default, required, choices, description }` |
+| `private` | Hidden from `list` without `--all` |
+| `languages` | Languages of the task's code blocks |
+| `sources`, `outputs` | Globs as written, relative to the task's working directory |
+| `if` | The condition as written, or `null` |
+| `timeout` | Seconds per attempt (`"2m"` is `120`), or `null` |
+| `retries` | Number of retries |
+| `once`, `parallel` | Booleans |
+| `file` | Absolute path of the task file the task was read from (the imported file for imported tasks), or `null` |
+| `line` | Line of the task's heading in `file` (1-based), or `null` |
 
 ## Options
 

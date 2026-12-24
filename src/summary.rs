@@ -1,6 +1,8 @@
 //! Human-readable description of a single task (`--summary`).
 
 use std::fmt::Write;
+use std::path::Path;
+use std::time::Duration;
 
 use crate::graph::badge_list;
 use crate::section::{ParamDef, Section};
@@ -89,6 +91,24 @@ pub fn render(section: &Section) -> String {
     out
 }
 
+/// A duration in seconds, without a fraction when it is whole (`30`, `0.5`).
+fn seconds(duration: Duration) -> serde_json::Value {
+    if duration.subsec_nanos() == 0 {
+        duration.as_secs().into()
+    } else {
+        duration.as_secs_f64().into()
+    }
+}
+
+/// `path` made absolute: after finding the task file in a parent directory
+/// `mq-task` works from there, so a relative path would mislead the caller.
+fn absolute(path: &Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
 /// The tasks as a JSON array, for scripts and editors (`list --json`).
 pub fn list_json(sections: &[Section]) -> String {
     let tasks: Vec<serde_json::Value> = sections
@@ -114,6 +134,15 @@ pub fn list_json(sections: &[Section]) -> String {
                 })).collect::<Vec<_>>(),
                 "private": s.private,
                 "languages": languages,
+                "sources": s.sources,
+                "outputs": s.outputs,
+                "if": s.condition,
+                "timeout": s.timeout.map(seconds),
+                "retries": s.retries,
+                "once": s.once,
+                "parallel": s.parallel,
+                "file": s.file.as_deref().map(absolute),
+                "line": s.line,
             })
         })
         .collect();
@@ -259,6 +288,49 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(render(&blank), "t\n");
+    }
+
+    #[test]
+    fn json_has_the_settings_and_location_tools_need() {
+        let sections = vec![
+            Section {
+                title: "build".into(),
+                sources: vec!["src/**".into()],
+                outputs: vec!["out".into()],
+                condition: Some("os == 'linux'".into()),
+                timeout: Some(Duration::from_secs(120)),
+                retries: 2,
+                once: true,
+                parallel: true,
+                file: Some("tasks.md".into()),
+                line: Some(7),
+                ..Default::default()
+            },
+            Section {
+                title: "bare".into(),
+                timeout: Some(Duration::from_millis(500)),
+                ..Default::default()
+            },
+            Section::default(),
+        ];
+        let value: serde_json::Value = serde_json::from_str(&list_json(&sections)).unwrap();
+        let task = &value[0];
+        assert_eq!(task["sources"], serde_json::json!(["src/**"]));
+        assert_eq!(task["outputs"], serde_json::json!(["out"]));
+        assert_eq!(task["if"], "os == 'linux'");
+        assert_eq!(task["timeout"], 120);
+        assert_eq!(task["retries"], 2);
+        assert_eq!(task["once"], true);
+        assert_eq!(task["parallel"], true);
+        let file = Path::new(task["file"].as_str().unwrap());
+        assert!(file.is_absolute() && file.ends_with("tasks.md"));
+        assert_eq!(task["line"], 7);
+        assert_eq!(value[1]["timeout"], 0.5);
+        for key in ["if", "timeout", "file", "line"] {
+            assert!(value[2].get(key).is_some_and(|v| v.is_null()), "{}", key);
+        }
+        assert_eq!(value[2]["sources"], serde_json::json!([]));
+        assert_eq!(value[2]["retries"], 0);
     }
 
     #[test]

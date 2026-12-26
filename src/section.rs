@@ -36,6 +36,10 @@ pub enum LoopSpec {
     From(String),
 }
 
+/// Most combinations a `matrix` may have. A few short axes multiply to more
+/// than fits in memory, so this is checked before they are expanded.
+const MAX_MATRIX: usize = 100_000;
+
 impl LoopSpec {
     /// Short description for graph output, e.g. `a, b, c` or `glob src/*.md`.
     pub fn summary(&self) -> String {
@@ -102,6 +106,17 @@ impl LoopSpec {
                         let mut out = Vec::new();
                         for (axis, values) in axes {
                             out.push((axis.clone(), list(values)?));
+                        }
+                        let combinations = out
+                            .iter()
+                            .try_fold(1usize, |n, (_, values)| n.checked_mul(values.len()));
+                        // An empty axis makes the whole product empty.
+                        let empty = out.iter().any(|(_, values)| values.is_empty());
+                        if !empty && combinations.is_none_or(|n| n > MAX_MATRIX) {
+                            return Err(invalid(&format!(
+                                "`matrix` has more than {} combinations",
+                                MAX_MATRIX
+                            )));
                         }
                         out.sort();
                         Ok(LoopSpec::Matrix(out))

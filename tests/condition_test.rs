@@ -242,6 +242,18 @@ proptest! {
         let _ = eval(&expr, &[("X", "1")]);
     }
 
+    // Real tokens get past the parser far more often than random characters.
+    #[test]
+    fn token_sequences_never_panic(
+        tokens in prop::collection::vec(prop::sample::select(vec![
+            "true", "false", "none", "1", "-1", "0", "\"é\"", "s\"${", "(", ")", "[", "]", "{", "}",
+            "!", "&&", "||", "==", "!=", "<", "+", "-", "*", "/", "%", "|", ",", ":", ";",
+            "if", "else", "let x =", "x", "len", "flag", "getenv", "os()", ".h", ".[0]",
+        ]), 0..16)
+    ) {
+        let _ = eval(&tokens.join(" "), &[]);
+    }
+
     #[test]
     fn expression_like_input_never_panics(
         expr in r#"[a-z()!&|=" ]{0,24}"#

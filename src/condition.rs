@@ -18,11 +18,16 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use mq_lang::{DefaultEngine, RuntimeValue};
 
 use crate::error::{Error, Result};
 use crate::util::is_truthy;
+
+/// How long a condition may take. mq has loops, so without a limit
+/// `while (true): ...` would hang the run, and `mq-task check` with it.
+const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Values a condition is evaluated against.
 pub struct CondContext<'a> {
@@ -38,6 +43,10 @@ fn lookup(env: &HashMap<String, String>, name: &str) -> Option<String> {
 
 /// Evaluate `expr`, returning an error for malformed expressions.
 pub fn evaluate(expr: &str, ctx: &CondContext) -> Result<bool> {
+    evaluate_within(expr, ctx, TIMEOUT)
+}
+
+fn evaluate_within(expr: &str, ctx: &CondContext, timeout: Duration) -> Result<bool> {
     let bad = |why: String| {
         Error::Config(format!(
             "Invalid `if` condition '{}': {}",
@@ -51,6 +60,7 @@ pub fn evaluate(expr: &str, ctx: &CondContext) -> Result<bool> {
 
     let mut engine = DefaultEngine::default();
     engine.load_builtin_module();
+    engine.set_timeout(timeout);
 
     let env = ctx.env.clone();
     engine.register_fn("getenv", {
@@ -158,5 +168,19 @@ mod tests {
         assert!(eval(r#"getenv("X") =="#, &[("X", "1")]).is_err());
         assert!(eval("", &[]).is_err());
         assert!(eval(r#"getenv("X")"#, &[("X", "1")]).is_err());
+    }
+
+    #[test]
+    fn endless_conditions_are_stopped() {
+        let env = HashMap::new();
+        let ctx = CondContext {
+            env: &env,
+            dir: None,
+        };
+        let started = std::time::Instant::now();
+        let err = evaluate_within("while (true): 1;", &ctx, Duration::from_millis(50));
+        assert!(err.unwrap_err().to_string().contains("timed out"));
+        assert!(started.elapsed() < TIMEOUT);
+        assert!(eval("def f(x): f(x); | f(1)", &[]).is_err());
     }
 }

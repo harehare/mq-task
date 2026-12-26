@@ -201,12 +201,22 @@ pub fn github_annotation(level: &str, title: &str, message: &str, at: Option<&st
     )
 }
 
+/// Longest word, in characters, that [`closest`] looks for. Comparing takes
+/// time and memory in proportion to the product of the lengths.
+const MAX_TYPO_LEN: usize = 200;
+
 /// The candidate most like `word`, when it is close enough to be a typo.
 pub fn closest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     let word = word.to_lowercase();
-    let limit = (word.chars().count() / 3).clamp(1, 3);
+    let len = word.chars().count();
+    if len > MAX_TYPO_LEN {
+        return None;
+    }
+    let limit = (len / 3).clamp(1, 3);
     candidates
         .into_iter()
+        // The distance is at least the difference in length.
+        .filter(|c| c.to_lowercase().chars().count().abs_diff(len) <= limit)
         .map(|c| (edit_distance(&word, &c.to_lowercase()), c))
         .filter(|(d, c)| *d > 0 && *d <= limit && c.to_lowercase() != word)
         .min_by_key(|(d, _)| *d)
@@ -328,6 +338,7 @@ impl std::io::Write for Fnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn parses_dotenv_files() {
@@ -516,5 +527,68 @@ mod tests {
             assert!(split_command_as("\"abc", posix).is_err());
         }
         assert!(split_command_as("'abc", true).is_err());
+    }
+
+    #[test]
+    fn very_long_words_are_not_compared() {
+        let long = "a".repeat(1_000_000);
+        let other = format!("{long}b");
+        assert_eq!(closest(&long, [other.as_str()]), None);
+        assert_eq!(
+            closest("retires", [long.as_str(), "retries"]),
+            Some("retries")
+        );
+    }
+
+    /// Text dense in the characters the quoting rules care about.
+    fn quoted_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            r#"[ab \t\n\r'"\\$`#=]{0,40}"#,
+            prop::collection::vec(any::<char>(), 0..40).prop_map(String::from_iter),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn split_command_never_panics_or_grows(input in quoted_text(), posix in any::<bool>()) {
+            if let Ok(words) = split_command_as(&input, posix) {
+                prop_assert!(words.iter().map(String::len).sum::<usize>() <= input.len());
+                prop_assert!(words.len() <= input.len());
+            }
+        }
+
+        #[test]
+        fn single_quoted_words_round_trip(words in prop::collection::vec("[^']{0,8}", 0..5)) {
+            let line = words.iter().map(|w| format!("'{w}'")).collect::<Vec<_>>().join(" ");
+            prop_assert_eq!(split_command_as(&line, true).unwrap(), words);
+        }
+
+        #[test]
+        fn windows_paths_keep_their_backslashes(words in prop::collection::vec(r#"[a-z\\ ]{0,8}"#, 0..5)) {
+            let line = words.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(" ");
+            prop_assert_eq!(split_command_as(&line, false).unwrap(), words);
+        }
+
+        #[test]
+        fn dotenv_never_panics_or_grows(input in quoted_text(), assign in any::<bool>()) {
+            let content = if assign { format!("export K={input}") } else { input };
+            if let Ok(vars) = parse_dotenv(&content) {
+                let size: usize = vars.iter().map(|(k, v)| k.len() + v.len()).sum();
+                prop_assert!(size <= content.len());
+            }
+        }
+
+        #[test]
+        fn dotenv_values_round_trip(value in quoted_text()) {
+            let escaped = value
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r");
+            prop_assert_eq!(
+                parse_dotenv(&format!("K=\"{escaped}\" # note")).unwrap(),
+                vec![("K".to_string(), value)]
+            );
+        }
     }
 }

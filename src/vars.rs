@@ -124,19 +124,23 @@ pub fn parse_table(context: &str, table: &toml::Table) -> Result<Vec<VarDef>> {
 /// Walk `s` and call `on_ref(name, start, end)` for each `${NAME}`; `$${` is
 /// an escape and `${...}` that is not a plain name is left alone.
 fn scan(s: &str, mut on_ref: impl FnMut(&str, usize, usize)) {
-    let bytes = s.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if s[i..].starts_with("$${") {
-            i += 3;
-        } else if s[i..].starts_with("${")
-            && let Some(close) = s[i + 2..].find('}')
-            && is_ident(&s[i + 2..i + 2 + close])
-        {
-            on_ref(&s[i + 2..i + 2 + close], i, i + 3 + close);
-            i += 3 + close;
-        } else {
-            i += s[i..].chars().next().map_or(1, char::len_utf8);
+    while let Some(found) = s[i..].find('$') {
+        let start = i + found;
+        let rest = &s[start..];
+        i = start + 1;
+        if rest.starts_with("$${") {
+            i = start + 3;
+        } else if let Some(body) = rest.strip_prefix("${") {
+            // Stop at the first character a name cannot have instead of
+            // looking for the `}`, which may be far away or missing.
+            let len = body
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(body.len());
+            if body[len..].starts_with('}') && is_ident(&body[..len]) {
+                i = start + len + 3;
+                on_ref(&body[..len], start, i);
+            }
         }
     }
 }
@@ -148,24 +152,60 @@ fn references(s: &str) -> Vec<String> {
     names
 }
 
+/// Most bytes that references may add to the vars of a task. Operating
+/// systems refuse a larger environment, and without a limit a few vars that
+/// each use the previous one twice would fill the memory.
+const MAX_EXPANSION: usize = 8 * 1024 * 1024;
+
+/// Why a text could not be interpolated.
+#[derive(Debug, PartialEq)]
+enum InterpolateError {
+    Unknown(String),
+    TooLarge,
+}
+
+impl std::fmt::Display for InterpolateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InterpolateError::Unknown(name) => write!(f, "unknown variable `${{{}}}`", name),
+            InterpolateError::TooLarge => write!(
+                f,
+                "the variables expand to more than {} MiB",
+                MAX_EXPANSION / (1024 * 1024)
+            ),
+        }
+    }
+}
+
 /// Replace `${NAME}` using `lookup`. A name `lookup` does not know is an
-/// error when `strict`, else the reference is kept as it was written.
+/// error when `strict`, else the reference is kept as it was written. The
+/// size of the inserted values is taken from `budget`.
 fn interpolate(
     s: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
     strict: bool,
-) -> std::result::Result<String, String> {
+    budget: &mut usize,
+) -> std::result::Result<String, InterpolateError> {
     let mut found: Vec<(usize, usize, String)> = Vec::new();
-    let mut unknown = None;
-    scan(s, |name, start, end| match lookup(name) {
-        Some(value) => found.push((start, end, value)),
-        None if strict => {
-            unknown.get_or_insert_with(|| name.to_string());
+    let mut error = None;
+    scan(s, |name, start, end| {
+        if error.is_some() {
+            return;
         }
-        None => {}
+        match lookup(name) {
+            Some(value) => match budget.checked_sub(value.len()) {
+                Some(left) => {
+                    *budget = left;
+                    found.push((start, end, value));
+                }
+                None => error = Some(InterpolateError::TooLarge),
+            },
+            None if strict => error = Some(InterpolateError::Unknown(name.to_string())),
+            None => {}
+        }
     });
-    if let Some(name) = unknown {
-        return Err(name);
+    if let Some(error) = error {
+        return Err(error);
     }
     let mut out = String::new();
     let mut at = 0;
@@ -283,31 +323,42 @@ pub struct ResolveContext<'a> {
 /// Names of the vars in `defs` that use any of `roots` (such as loop
 /// variables), directly or through other vars, in declaration order.
 pub fn depending_on(defs: &[VarDef], roots: &[String]) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    loop {
-        let before = found.len();
-        for def in defs {
-            if found.contains(&def.name) {
-                continue;
+    // From each name to the vars that use it, followed from the roots.
+    let mut users: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, def) in defs.iter().enumerate() {
+        for r in references(&def.value.text()) {
+            if r != def.name {
+                users.entry(r).or_default().push(i);
             }
-            let text = def.value.text();
-            if references(&text)
-                .iter()
-                .any(|r| *r != def.name && (roots.contains(r) || found.contains(r)))
-            {
-                found.push(def.name.clone());
-            }
-        }
-        if found.len() == before {
-            return found;
         }
     }
+    let mut found: HashSet<&str> = HashSet::new();
+    let mut pending: Vec<&str> = roots.iter().map(String::as_str).collect();
+    while let Some(name) = pending.pop() {
+        for &i in users.get(name).into_iter().flatten() {
+            if found.insert(&defs[i].name) {
+                pending.push(&defs[i].name);
+            }
+        }
+    }
+    let mut names: Vec<String> = Vec::new();
+    for def in defs {
+        if found.remove(def.name.as_str()) {
+            names.push(def.name.clone());
+        }
+    }
+    names
 }
+
+/// How long an mq query may take when the task has no `timeout`. It runs in
+/// this process, so Ctrl+C could not stop one that loops forever.
+const MQ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Run an mq `query` over the file `from` (relative to `dir`) and join the
 /// results, one per line. The kind of input follows the extension:
-/// Markdown (also the fallback), MDX, HTML or plain text.
-fn run_mq(name: &str, query: &str, from: &str, dir: Option<&Path>) -> Result<String> {
+/// Markdown (also the fallback), MDX, HTML or plain text. Stops at `io`'s
+/// deadline.
+fn run_mq(name: &str, query: &str, from: &str, dir: Option<&Path>, io: &TaskIo) -> Result<String> {
     let fail = |why: String| Error::Variable(name.to_string(), why);
     let path = match dir {
         Some(dir) if !Path::new(from).is_absolute() => dir.join(from),
@@ -329,9 +380,17 @@ fn run_mq(name: &str, query: &str, from: &str, dir: Option<&Path>) -> Result<Str
 
     let mut engine: mq_lang::Engine = mq_lang::Engine::default();
     engine.load_builtin_module();
-    let results = engine
-        .eval(query, input.into_iter())
-        .map_err(|e| fail(format!("mq query `{}` failed: {}", query, e)))?;
+    engine.set_timeout(
+        io.deadline
+            .map_or(MQ_TIMEOUT, |d| d.saturating_duration_since(Instant::now())),
+    );
+    let results = engine.eval(query, input.into_iter()).map_err(|e| {
+        if e.is_timeout() && io.deadline.is_some() {
+            Error::Timeout(io.name.to_string())
+        } else {
+            fail(format!("mq query `{}` failed: {}", query, e))
+        }
+    })?;
     let lines: Vec<String> = results
         .into_iter()
         .filter(|v| !v.is_none())
@@ -386,56 +445,58 @@ pub fn resolve(defs: &[VarDef], ctx: &ResolveContext) -> Result<Vec<(String, Str
         .map(|(i, d)| (d.name.as_str(), i))
         .collect();
 
-    // Order so that a var comes after the vars it refers to.
-    let text = |d: &VarDef| d.value.text();
+    // Order so that a var comes after the vars it refers to. The walk keeps
+    // its own stack: a long chain of vars must not overflow the thread's.
+    let uses: Vec<Vec<usize>> = by_name
+        .iter()
+        .map(|d| {
+            references(&d.value.text())
+                .iter()
+                .filter(|r| **r != d.name)
+                .filter_map(|r| index.get(r.as_str()).copied())
+                .collect()
+        })
+        .collect();
     let mut order: Vec<usize> = Vec::new();
     let mut state = vec![0u8; by_name.len()]; // 0 new, 1 visiting, 2 done
-    fn visit(
-        i: usize,
-        by_name: &[&VarDef],
-        index: &HashMap<&str, usize>,
-        text: &dyn Fn(&VarDef) -> String,
-        state: &mut [u8],
-        order: &mut Vec<usize>,
-        path: &mut Vec<String>,
-    ) -> Result<()> {
-        match state[i] {
-            2 => return Ok(()),
-            1 => {
-                path.push(by_name[i].name.clone());
-                return Err(Error::Variable(
-                    by_name[i].name.clone(),
-                    format!("circular reference: {}", path.join(" -> ")),
-                ));
-            }
-            _ => {}
+    for root in 0..by_name.len() {
+        if state[root] != 0 {
+            continue;
         }
-        state[i] = 1;
-        path.push(by_name[i].name.clone());
-        for r in references(&text(by_name[i])) {
-            if r != by_name[i].name
-                && let Some(&j) = index.get(r.as_str())
-            {
-                visit(j, by_name, index, text, state, order, path)?;
+        state[root] = 1;
+        // Each var being visited, with how many of its `uses` were followed.
+        let mut path = vec![(root, 0)];
+        while let Some((i, next)) = path.last_mut() {
+            let Some(&j) = uses[*i].get(*next) else {
+                state[*i] = 2;
+                order.push(*i);
+                path.pop();
+                continue;
+            };
+            *next += 1;
+            match state[j] {
+                0 => {
+                    state[j] = 1;
+                    path.push((j, 0));
+                }
+                1 => {
+                    let names: Vec<&str> = path
+                        .iter()
+                        .map(|(i, _)| *i)
+                        .chain([j])
+                        .map(|i| by_name[i].name.as_str())
+                        .collect();
+                    return Err(Error::Variable(
+                        by_name[j].name.clone(),
+                        format!("circular reference: {}", names.join(" -> ")),
+                    ));
+                }
+                _ => {}
             }
         }
-        path.pop();
-        state[i] = 2;
-        order.push(i);
-        Ok(())
-    }
-    for i in 0..by_name.len() {
-        visit(
-            i,
-            &by_name,
-            &index,
-            &text,
-            &mut state,
-            &mut order,
-            &mut Vec::new(),
-        )?;
     }
 
+    let mut budget = MAX_EXPANSION;
     let mut resolved: Vec<(String, String)> = Vec::new();
     for i in order {
         let def = by_name[i];
@@ -452,16 +513,12 @@ pub fn resolve(defs: &[VarDef], ctx: &ResolveContext) -> Result<Vec<(String, Str
                 .map(|(_, v)| v.clone())
                 .or_else(|| std::env::var(name).ok())
         };
+        let fail = |e: InterpolateError| Error::Variable(def.name.clone(), e.to_string());
         let value = match &def.value {
-            VarValue::Literal(s) => interpolate(s, &lookup, true).map_err(|unknown| {
-                Error::Variable(
-                    def.name.clone(),
-                    format!("unknown variable `${{{}}}`", unknown),
-                )
-            })?,
+            VarValue::Literal(s) => interpolate(s, &lookup, true, &mut budget).map_err(fail)?,
             VarValue::Shell(cmd) => {
                 // Unknown names stay: the shell may define them itself.
-                let cmd = interpolate(cmd, &lookup, false).unwrap_or_else(|_| cmd.clone());
+                let cmd = interpolate(cmd, &lookup, false, &mut budget).map_err(fail)?;
                 if ctx.dry_run {
                     format!("<sh: {}>", cmd)
                 } else {
@@ -490,13 +547,8 @@ pub fn resolve(defs: &[VarDef], ctx: &ResolveContext) -> Result<Vec<(String, Str
             VarValue::Mq { query, from } => {
                 // As in a command, a name that is not a var stays: mq has its
                 // own `${...}` in interpolated strings.
-                let query = interpolate(query, &lookup, false).unwrap_or_else(|_| query.clone());
-                let from = interpolate(from, &lookup, true).map_err(|unknown| {
-                    Error::Variable(
-                        def.name.clone(),
-                        format!("unknown variable `${{{}}}`", unknown),
-                    )
-                })?;
+                let query = interpolate(query, &lookup, false, &mut budget).map_err(fail)?;
+                let from = interpolate(from, &lookup, true, &mut budget).map_err(fail)?;
                 if ctx.dry_run {
                     format!("<mq: {} {}>", from, query)
                 } else {
@@ -513,7 +565,7 @@ pub fn resolve(defs: &[VarDef], ctx: &ResolveContext) -> Result<Vec<(String, Str
                     match &*slot {
                         Some(hit) => hit.clone(),
                         None => {
-                            let out = run_mq(&def.name, &query, &from, ctx.dir)?;
+                            let out = run_mq(&def.name, &query, &from, ctx.dir, ctx.io)?;
                             *slot = Some(out.clone());
                             out
                         }
@@ -535,6 +587,7 @@ pub fn resolve(defs: &[VarDef], ctx: &ResolveContext) -> Result<Vec<(String, Str
 mod tests {
     use super::*;
     use crate::events::NullObserver;
+    use proptest::prelude::*;
     use std::sync::atomic::AtomicBool;
 
     fn io(cancel: &AtomicBool, deadline: Option<Instant>) -> TaskIo<'_> {
@@ -647,18 +700,27 @@ mod tests {
         assert_eq!(references("日本語 ${A}"), vec!["A"]);
     }
 
+    /// [`interpolate`] with the whole budget.
+    fn expand(
+        s: &str,
+        lookup: &dyn Fn(&str) -> Option<String>,
+        strict: bool,
+    ) -> std::result::Result<String, InterpolateError> {
+        interpolate(s, lookup, strict, &mut MAX_EXPANSION.clone())
+    }
+
     #[test]
     fn interpolation_replaces_known_names_only_in_braces() {
         let lookup = |n: &str| (n == "A").then(|| "1".to_string());
-        assert_eq!(interpolate("x${A}y${A}", &lookup, true).unwrap(), "x1y1");
+        assert_eq!(expand("x${A}y${A}", &lookup, true).unwrap(), "x1y1");
+        assert_eq!(expand("$A ${x:-d}", &lookup, true).unwrap(), "$A ${x:-d}");
+        assert_eq!(expand("$${A}", &lookup, true).unwrap(), "${A}");
+        assert_eq!(expand("${B}", &lookup, false).unwrap(), "${B}");
         assert_eq!(
-            interpolate("$A ${x:-d}", &lookup, true).unwrap(),
-            "$A ${x:-d}"
+            expand("${B} ${A}", &lookup, true).unwrap_err(),
+            InterpolateError::Unknown("B".into())
         );
-        assert_eq!(interpolate("$${A}", &lookup, true).unwrap(), "${A}");
-        assert_eq!(interpolate("${B}", &lookup, false).unwrap(), "${B}");
-        assert_eq!(interpolate("${B} ${A}", &lookup, true).unwrap_err(), "B");
-        assert_eq!(interpolate("日本${A}語", &lookup, true).unwrap(), "日本1語");
+        assert_eq!(expand("日本${A}語", &lookup, true).unwrap(), "日本1語");
     }
 
     #[test]
@@ -1119,5 +1181,109 @@ mod tests {
         )
         .unwrap();
         assert_eq!(except, pairs(&[("A", "a")]));
+    }
+
+    #[test]
+    fn an_endless_mq_query_stops_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "# x\n").unwrap();
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let err = run_mq(
+            "V",
+            "while (true): 1;",
+            "a.md",
+            Some(dir.path()),
+            &io(&cancel, Some(deadline)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+    }
+
+    #[test]
+    fn unclosed_references_take_linear_time() {
+        let started = Instant::now();
+        let text = "${".repeat(1_000_000);
+        assert_eq!(expand(&text, &|_| None, true).unwrap(), text);
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn values_that_multiply_are_an_error() {
+        let mut defs = vec![lit("V0", "0123456789")];
+        for i in 1..64 {
+            defs.push(lit(&format!("V{i}"), &format!("${{V{0}}}${{V{0}}}", i - 1)));
+        }
+        let err = run(&defs, &[], &[]).unwrap_err().to_string();
+        assert!(err.contains("expand to more than 8 MiB"), "{err}");
+    }
+
+    #[test]
+    fn a_long_chain_of_vars_does_not_overflow_the_stack() {
+        let n = 20_000;
+        let mut defs: Vec<VarDef> = (0..n)
+            .map(|i| lit(&format!("V{i}"), &format!("${{V{}}}", i + 1)))
+            .collect();
+        defs.push(lit(&format!("V{n}"), "end"));
+        assert_eq!(depending_on(&defs, &[format!("V{n}")]).len(), n);
+        let vars = run(&defs, &[], &[]).unwrap();
+        assert_eq!(vars[0], ("V0".to_string(), "end".to_string()));
+    }
+
+    /// Text made of the pieces that mean something to `scan`.
+    fn template() -> impl Strategy<Value = String> {
+        let piece = prop_oneof![
+            prop::sample::select(vec![
+                "$", "{", "}", "${", "$${", "${A}", "${B}", "$${A}", "é"
+            ])
+            .prop_map(str::to_string),
+            "[A-C_0 ]{0,3}",
+            any::<char>().prop_map(String::from),
+        ];
+        prop::collection::vec(piece, 0..16).prop_map(|v| v.concat())
+    }
+
+    proptest! {
+        #[test]
+        fn interpolation_never_panics(s in template(), strict in any::<bool>()) {
+            let lookup = |n: &str| (n == "A").then(|| "${A}é".to_string());
+            let _ = expand(&s, &lookup, strict);
+        }
+
+        #[test]
+        fn unknown_names_are_kept_unless_strict(s in template()) {
+            prop_assert_eq!(expand(&s, &|_| None, false).unwrap(), s.replace("$${", "${"));
+            let strict = expand(&s, &|_| None, true);
+            match references(&s).first() {
+                Some(name) => {
+                    prop_assert_eq!(strict.unwrap_err(), InterpolateError::Unknown(name.clone()));
+                }
+                None => prop_assert!(strict.is_ok()),
+            }
+        }
+
+        #[test]
+        fn inserted_values_stay_within_the_budget(s in template(), budget in 0usize..12) {
+            let mut left = budget;
+            let result = interpolate(&s, &|_| Some("xyz".into()), true, &mut left);
+            let needed = references(&s).len() * 3;
+            prop_assert_eq!(result.is_ok(), needed <= budget);
+            if result.is_ok() {
+                prop_assert_eq!(left, budget - needed);
+            }
+        }
+
+        // Any graph of references resolves or is reported as circular.
+        #[test]
+        fn resolving_literals_terminates(values in prop::collection::vec(template(), 1..5)) {
+            let defs: Vec<VarDef> = ["A", "B", "C", "D"]
+                .iter()
+                .zip(&values)
+                .map(|(name, value)| lit(name, value))
+                .collect();
+            if let Ok(vars) = run(&defs, &[], &[]) {
+                prop_assert_eq!(vars.len(), defs.len());
+            }
+        }
     }
 }

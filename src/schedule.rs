@@ -311,6 +311,10 @@ fn expand_loop(section: &Section, spec: &LoopSpec, ctx: &PlanContext) -> Result<
         // Resolved at run time.
         LoopSpec::From(_) => Vec::new(),
         LoopSpec::Matrix(axes) => {
+            // An empty axis empties the product; find it before building the rest.
+            if axes.iter().any(|(_, values)| values.is_empty()) {
+                return Ok(Vec::new());
+            }
             let mut combos: Vec<Vec<(String, String)>> = vec![Vec::new()];
             for (axis, values) in axes {
                 combos = combos
@@ -1430,7 +1434,13 @@ mod tests {
         let plan = build_plan(&sections, "t", false).unwrap();
         assert!(plan.nodes[0].skip.is_some());
 
-        let empty_axis = LoopSpec::Matrix(vec![("os".into(), Vec::new())]);
+        // The other axes alone would make 10^30 combinations.
+        let digits: Vec<String> = (0..10).map(|n| n.to_string()).collect();
+        let mut axes: Vec<_> = (0..30)
+            .map(|i| (format!("a{i:02}"), digits.clone()))
+            .collect();
+        axes.push(("os".into(), Vec::new()));
+        let empty_axis = LoopSpec::Matrix(axes);
         let sections = vec![with_code(looped("t", empty_axis))];
         let plan = build_plan(&sections, "t", false).unwrap();
         assert!(plan.nodes[0].skip.is_some());
